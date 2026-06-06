@@ -97,35 +97,29 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
         self.max_capture_size = (
             get_current_vllm_config().compilation_config.max_cudagraph_capture_size
         )
+        self.gemm1_clamp_limit: torch.Tensor | None = None
+        if quant_config.gemm1_clamp_limit is not None:
+            self.gemm1_clamp_limit = torch.tensor(
+                [quant_config.gemm1_clamp_limit] * self.num_experts,
+                dtype=torch.float32,
+                device=self.device,
+            )
 
         if quant_config.weight_quant_dtype == "mxfp4":
-            self.gemm1_alpha = (
-                torch.tensor(
-                    [quant_config.gemm1_alpha] * self.num_experts,
+            # This value is used specifically for gpt-oss,
+            # Need to revisit this for other models
+            self.gemm1_alpha = torch.tensor(
+                [1.702] * self.num_experts, dtype=torch.float32, device=self.device
+            )
+            self.gemm1_beta = torch.tensor(
+                [1.0] * self.num_experts, dtype=torch.float32, device=self.device
+            )
+            if self.gemm1_clamp_limit is None:
+                self.gemm1_clamp_limit = torch.tensor(
+                    [7.0] * self.num_experts,
                     dtype=torch.float32,
                     device=self.device,
                 )
-                if quant_config.gemm1_alpha is not None
-                else None
-            )
-            self.gemm1_beta = (
-                torch.tensor(
-                    [quant_config.gemm1_beta] * self.num_experts,
-                    dtype=torch.float32,
-                    device=self.device,
-                )
-                if quant_config.gemm1_beta is not None
-                else None
-            )
-            self.gemm1_clamp_limit = (
-                torch.tensor(
-                    [quant_config.gemm1_clamp_limit] * self.num_experts,
-                    dtype=torch.float32,
-                    device=self.device,
-                )
-                if quant_config.gemm1_clamp_limit is not None
-                else None
-            )
             if quant_config.quant_dtype == "mxfp8":
                 self.fake_input_scale = torch.ones(
                     self.num_experts,
@@ -293,7 +287,9 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
         fc2_expert_biases = None
         swiglu_alpha = None
         swiglu_beta = None
-        swiglu_limit = None
+        swiglu_limit = (
+            self.gemm1_clamp_limit if activation == MoEActivation.SILU else None
+        )
         use_mxfp8_act_scaling = False
         use_w4_group_scaling = False
         # Select quantization metadata based on FP8 format/path
@@ -333,6 +329,9 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
         elif self.weight_quant_dtype == "mxfp4":
             assert self.w1_scale is not None and self.w2_scale is not None
             assert w1.is_contiguous() and w2.is_contiguous()
+            assert self.gemm1_alpha is not None
+            assert self.gemm1_beta is not None
+            assert self.gemm1_clamp_limit is not None
             assert topk_ids.is_contiguous()
 
             fc1_expert_biases = self.w1_bias

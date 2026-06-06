@@ -117,8 +117,11 @@ class FlashMLASparseBackend(AttentionBackend):
 
     @classmethod
     def get_supported_head_sizes(cls) -> list[int]:
-        # V3.2: 576 (512 NoPE + 64 RoPE); DeepseekV4: 512 (448 NoPE + 64 RoPE)
-        return [512, 576]
+        # DeepSeek V3.2 layout: 512 NoPE + 64 RoPE = 576.
+        # DeepSeek V4 uses 448 NoPE + 64 RoPE = 512 and overrides this in
+        # vllm/models/deepseek_v4/nvidia/flashmla.py:
+        # DeepseekV4FlashMLASparseBackend.get_supported_head_sizes.
+        return [576]
 
     @classmethod
     def is_mla(cls) -> bool:
@@ -143,31 +146,6 @@ class FlashMLASparseBackend(AttentionBackend):
         if cache_dtype_str == "fp8_ds_mla":
             # V3.2 main MLA: 656-byte custom storage format. See module docstring.
             return (num_blocks, block_size, 656)
-        else:
-            return (num_blocks, block_size, head_size)
-
-
-class DeepseekV4FlashMLASparseBackend(FlashMLASparseBackend):
-    @staticmethod
-    def get_supported_kernel_block_sizes() -> list[int | MultipleOf]:
-        return [256]
-
-    @staticmethod
-    def get_name() -> str:
-        return "V4_FLASHMLA_SPARSE"
-
-    @staticmethod
-    def get_kv_cache_shape(
-        num_blocks: int,
-        block_size: int,
-        num_kv_heads: int,
-        head_size: int,
-        cache_dtype_str: str = "auto",
-    ) -> tuple[int, ...]:
-        if cache_dtype_str == "fp8_ds_mla":
-            # DeepseekV4 main MLA: 584B per token (448 NoPE + 128 RoPE + 8 fp8 scale).
-            # head_size passed in is the semantic head_dim (512).
-            return (num_blocks, block_size, 584)
         else:
             return (num_blocks, block_size, head_size)
 
@@ -265,7 +243,6 @@ def get_prefill_workspace_size(max_model_len: int):
 
 class FlashMLASparseMetadataBuilder(AttentionMetadataBuilder[FlashMLASparseMetadata]):
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
-
 
     def __init__(
         self,
@@ -1083,44 +1060,6 @@ def build_c128a_topk_metadata(
     if num_tokens == 0:
         return global_decode, decode_lens, prefill_local
 
-    BLOCK_SIZE = 1024
-
-    # Compute the smallest BLOCK_SIZE-aligned width that covers every
-    # in-flight token's num_compressed. When ``max_model_len`` is much
-    # larger than the actual prompts (e.g. 1M cap with 2K inputs) the
-    # original ``range(0, max_compressed_tokens, BLOCK_SIZE)`` iterated
-    # over a tail that always wrote ``-1`` for shorter contexts. Capping
-    # the inner loop at ``effective_topk`` cuts those dead iterations.
-    #
-    # This builder runs OUTSIDE the CUDA-graph-captured forward pass, so
-    # ``effective_topk`` may vary freely per call. To keep downstream
-    # (which reads the full ``max_compressed_tokens`` buffer width inside
-    # the captured forward) correct, we pre-fill the active slice with
-    # ``-1`` so the kernel-skipped tail is treated as "invalid" by the
-    # sentinel checks in the sparse MLA accumulate kernels.
-    if num_decode_tokens > 0:
-        global_decode_buffer[:num_decode_tokens].fill_(-1)
-        decode_lens_buffer[:num_decode_tokens].zero_()
-    if num_prefill_tokens > 0:
-        prefill_buffer[:num_prefill_tokens].fill_(-1)
-
-    # ``.item()`` is a host sync, but this builder runs in metadata
-    # build (outside the captured forward) so it is harmless w.r.t.
-    # cudagraph capture/replay (see the comment block above).
-    max_pos = int(positions.max().item())
-    max_num_compressed = min(
-        max((max_pos + 1) // compress_ratio, 0),
-        max_compressed_tokens,
-    )
-    effective_topk_arg = min(
-        max_compressed_tokens,
-        cdiv(max_num_compressed, BLOCK_SIZE) * BLOCK_SIZE,
-    )
-    if effective_topk_arg == 0:
-        # Nothing to write; the fill_(-1) above already produced the
-        # correct "all-invalid" buffer state.
-        return global_decode, decode_lens, prefill_local
-
     _build_c128a_topk_metadata_kernel[(num_tokens,)](
         global_decode_buffer,
         global_decode_buffer.stride(0),
@@ -1129,29 +1068,19 @@ def build_c128a_topk_metadata(
         prefill_buffer.stride(0),
         positions,
         compress_ratio,
-        effective_topk_arg,
+        max_compressed_tokens,
         num_decode_tokens,
         token_to_req_indices,
         block_table,
         block_table.stride(0),
         block_size,
         slot_mapping,
-        BLOCK_SIZE=BLOCK_SIZE,
+        BLOCK_SIZE=1024,
     )
     return global_decode, decode_lens, prefill_local
 
 
-@triton.jit(
-    do_not_specialize=[
-        "global_decode_stride",
-        "prefill_local_stride",
-        "compress_ratio",
-        "effective_topk",
-        "num_decode_tokens",
-        "block_table_stride",
-        "block_size",
-    ]
-)
+@triton.jit
 def _build_c128a_topk_metadata_kernel(
     # Decode outputs
     global_decode_ptr,
@@ -1163,7 +1092,7 @@ def _build_c128a_topk_metadata_kernel(
     # Inputs
     positions_ptr,
     compress_ratio,
-    effective_topk,
+    max_compressed_tokens,
     num_decode_tokens,
     token_to_req_indices_ptr,
     block_table_ptr,
@@ -1172,18 +1101,10 @@ def _build_c128a_topk_metadata_kernel(
     slot_mapping_ptr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    # ``effective_topk`` is the BLOCK_SIZE-aligned cap that covers every
-    # in-flight token's ``num_compressed`` (computed by the Python
-    # caller in ``build_c128a_topk_metadata``). The buffer columns
-    # extend out to the Python-side ``max_compressed_tokens`` width;
-    # entries past ``effective_topk`` are left at ``-1`` by the caller's
-    # ``fill_(-1)`` pre-pass so the downstream sparse MLA accumulate
-    # kernels treat them as invalid via their ``kv_index >= 0`` /
-    # ``slot_id >= 0`` sentinel checks.
     token_idx = tl.program_id(0)
     position = tl.load(positions_ptr + token_idx)
     num_compressed = (position + 1) // compress_ratio
-    num_compressed = tl.minimum(num_compressed, effective_topk)
+    num_compressed = tl.minimum(num_compressed, max_compressed_tokens)
     is_decode = token_idx < num_decode_tokens
 
     if is_decode:
@@ -1191,9 +1112,9 @@ def _build_c128a_topk_metadata_kernel(
         is_valid_token = tl.load(slot_mapping_ptr + token_idx) >= 0
         req_idx = tl.load(token_to_req_indices_ptr + token_idx)
         count = tl.zeros((), dtype=tl.int32)
-        for i in range(0, effective_topk, BLOCK_SIZE):
+        for i in range(0, max_compressed_tokens, BLOCK_SIZE):
             offset = i + tl.arange(0, BLOCK_SIZE)
-            mask = offset < effective_topk
+            mask = offset < max_compressed_tokens
             is_valid = offset < num_compressed
 
             block_indices = offset // block_size
@@ -1218,9 +1139,9 @@ def _build_c128a_topk_metadata_kernel(
     else:
         # --- Prefill: write local indices ---
         pfx_idx = token_idx - num_decode_tokens
-        for i in range(0, effective_topk, BLOCK_SIZE):
+        for i in range(0, max_compressed_tokens, BLOCK_SIZE):
             offset = i + tl.arange(0, BLOCK_SIZE)
-            mask = offset < effective_topk
+            mask = offset < max_compressed_tokens
             tl.store(
                 prefill_local_ptr + pfx_idx * prefill_local_stride + offset,
                 tl.where(offset < num_compressed, offset, -1),

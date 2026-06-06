@@ -2,14 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+from collections.abc import Sequence
+
 import torch
 
 from vllm import _custom_ops as ops
 from vllm.model_executor.layers.quantization.input_quant_fp8 import QuantFP8
 from vllm.model_executor.layers.quantization.utils import replace_parameter
-from vllm.model_executor.layers.quantization.utils.fp8_utils import (
-    _upcast_e8m0_to_fp32,
-)
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     GroupShape,
 )
@@ -17,6 +16,7 @@ from vllm.model_executor.layers.quantization.utils.w8a8_utils import (
     CUTLASS_BLOCK_FP8_SUPPORTED,
     convert_to_channelwise,
 )
+from vllm.model_executor.utils import set_weight_attrs
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import direct_register_custom_op
 
@@ -27,20 +27,6 @@ from .ScaledMMLinearKernel import (
     Int8ScaledMMLinearKernel,
     Int8ScaledMMLinearLayerConfig,
 )
-
-
-def _is_sm12x_compute_capability(compute_capability) -> bool:
-    if compute_capability is None:
-        return current_platform.is_device_capability_family(120)
-
-    if isinstance(compute_capability, tuple):
-        return compute_capability[0] == 12
-
-    to_int = getattr(compute_capability, "to_int", None)
-    if callable(to_int):
-        return to_int() // 10 == 12
-
-    return int(compute_capability) // 10 == 12
 
 
 class CutlassInt8ScaledMMLinearKernel(Int8ScaledMMLinearKernel):
@@ -167,6 +153,12 @@ class CutlassInt8ScaledMMLinearKernel(Int8ScaledMMLinearKernel):
 
 
 class CutlassFP8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
+    def __init__(
+        self, c: FP8ScaledMMLinearLayerConfig, layer_param_names: Sequence[str]
+    ) -> None:
+        self.logical_output_size: int | None = None
+        super().__init__(c, layer_param_names)
+
     @classmethod
     def is_supported(
         cls, compute_capability: int | None = None
@@ -193,6 +185,53 @@ class CutlassFP8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
         pad_spec[-(2 * dim + 1)] = pad_size
         return torch.nn.functional.pad(x, pad_spec, value=value)
 
+    @staticmethod
+    def padded_weight_loader(param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
+        if loaded_weight.shape != param.shape:
+            slices = tuple(slice(0, s) for s in loaded_weight.shape)
+            param.data[slices].copy_(loaded_weight)
+        else:
+            param.data.copy_(loaded_weight.view(param.shape))
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        weight_name, weight_scale_name, _, _ = self.layer_param_names
+        weight = getattr(layer, weight_name)
+
+        # keep the logical output width so runtime can slice away static padding.
+        self.logical_output_size = weight.shape[1]
+
+        pad_k = (16 - weight.shape[0] % 16) % 16
+        pad_n = (16 - weight.shape[1] % 16) % 16
+        if pad_k == 0 and pad_n == 0:
+            return
+
+        # B is column-major [K, N]
+        padded_weight = torch.nn.functional.pad(
+            weight.t().contiguous(),
+            (0, pad_k, 0, pad_n),
+        ).t()
+        replace_parameter(layer, weight_name, padded_weight.data)
+        set_weight_attrs(
+            getattr(layer, weight_name),
+            {
+                "weight_loader": self.padded_weight_loader,
+            },
+        )
+
+        weight_scale = getattr(layer, weight_scale_name, None)
+        if weight_scale is not None and pad_n > 0 and weight_scale.numel() > 1:
+            flat_scale = weight_scale.reshape(-1)
+            padded_scale = self._pad_to_alignment(
+                flat_scale, dim=0, alignment=16, value=1.0
+            ).view(-1, *weight_scale.shape[1:])
+            replace_parameter(layer, weight_scale_name, padded_scale.data)
+            set_weight_attrs(
+                getattr(layer, weight_name),
+                {
+                    "weight_loader": self.padded_weight_loader,
+                },
+            )
+
     def apply_scaled_mm(
         self,
         *,
@@ -204,39 +243,25 @@ class CutlassFP8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
         bias: torch.Tensor | None,
         output_shape: list,
     ) -> torch.Tensor:
-        # Per-tensor/Per-channel padding to use Cutlass instead of Triton.
-        K, N = B.shape
-        pad_k = (16 - K % 16) % 16
-        pad_n = (16 - N % 16) % 16
+        padded_k, padded_n = B.shape
+        output_size = self.logical_output_size
+        assert output_size is not None
+        pad_k = padded_k - A.shape[1]
+        pad_n = padded_n - output_size
 
-        if pad_k > 0 or pad_n > 0:
-            # B is column-major [K, N].  Transpose to row-major [N, K],
-            # pad both dims in one call, then transpose back so the
-            # result keeps column-major layout with stride (1, K_padded).
-            B = torch.nn.functional.pad(B.t().contiguous(), (0, pad_k, 0, pad_n)).t()
-
-            if pad_k > 0:
-                A = self._pad_to_alignment(A, dim=1, alignment=16)
-            if pad_n > 0:
-                if bias is not None:
-                    bias = self._pad_to_alignment(bias, dim=0, alignment=16)
-                # Bs is per-tensor (numel==1) or per-channel (numel==N)
-                # in this kernel class — never 2D block-wise.
-                if Bs.numel() > 1:
-                    Bs = self._pad_to_alignment(
-                        Bs.view(-1), dim=0, alignment=16, value=1.0
-                    )
-                    if Bs.dim() == 1 and B.shape[1] > 1:
-                        Bs = Bs.view(-1, 1)
+        if pad_k > 0:
+            A = self._pad_to_alignment(A, dim=1, alignment=16)
+        if pad_n > 0 and bias is not None:
+            bias = self._pad_to_alignment(bias, dim=0, alignment=16)
 
         output = ops.cutlass_scaled_mm(
             A, B, out_dtype=out_dtype, scale_a=As, scale_b=Bs, bias=bias
         )
 
         if pad_n > 0:
-            output = output[..., :N].contiguous()
+            output = output[..., :output_size].contiguous()
 
-        return output.view(*output_shape)
+        return output.view(*output_shape[:-1], output_size)
 
 
 class CutlassFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
@@ -255,9 +280,6 @@ class CutlassFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
 
     @classmethod
     def is_supported(cls, compute_capability=None):
-        if _is_sm12x_compute_capability(compute_capability):
-            return False, "CUTLASS block-scaled FP8 GEMM is not supported on SM12x."
-
         if not CUTLASS_BLOCK_FP8_SUPPORTED:
             return (
                 False,
@@ -280,31 +302,6 @@ class CutlassFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
                 "quantization with group_shape=(1,128).",
             )
         return True, None
-
-    def process_weights_after_loading(self, layer: torch.nn.Module):
-        super().process_weights_after_loading(layer)
-        params = self._get_layer_params(layer)
-        weight_scale = (
-            params.weight_scale
-            if params.weight_scale_inv is None
-            else params.weight_scale_inv
-        )
-        scale_attr_name = (
-            params.WEIGHT_SCALE
-            if params.weight_scale_inv is None
-            else params.WEIGHT_SCALE_INV
-        )
-        e8m0_dtype = getattr(torch, "float8_e8m0fnu", None)
-        if (
-            e8m0_dtype is not None
-            and weight_scale is not None
-            and weight_scale.dtype == e8m0_dtype
-        ):
-            replace_parameter(
-                layer,
-                scale_attr_name,
-                _upcast_e8m0_to_fp32(weight_scale),
-            )
 
     def apply_block_scaled_mm(
         self,

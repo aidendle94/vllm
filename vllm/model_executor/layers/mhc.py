@@ -5,7 +5,6 @@ import torch
 # this import will also register the custom ops
 import vllm.model_executor.kernels.mhc as mhc_kernels
 from vllm.model_executor.custom_op import CustomOp
-from vllm.platforms import current_platform
 
 
 # --8<-- [start:mhc_pre]
@@ -35,36 +34,9 @@ class MHCPreOp(CustomOp):
         hc_post_mult_value: float,
         sinkhorn_repeat: int,
         n_splits: int = 1,
+        norm_weight: torch.Tensor | None = None,
+        norm_eps: float = 0.0,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        if torch.compiler.is_compiling():
-            return torch.ops.vllm.mhc_pre_tilelang(
-                residual,
-                fn,
-                hc_scale,
-                hc_base,
-                rms_eps,
-                hc_pre_eps,
-                hc_sinkhorn_eps,
-                hc_post_mult_value,
-                sinkhorn_repeat,
-                n_splits,
-            )
-
-        from vllm.v1.attention.backends.mla.b12x_integration import b12x_mhc_pre
-
-        b12x_out = b12x_mhc_pre(
-            residual,
-            fn,
-            hc_scale,
-            hc_base,
-            rms_eps=rms_eps,
-            hc_pre_eps=hc_pre_eps,
-            hc_sinkhorn_eps=hc_sinkhorn_eps,
-            hc_post_mult_value=hc_post_mult_value,
-            sinkhorn_repeat=sinkhorn_repeat,
-        )
-        if b12x_out is not None:
-            return b12x_out
         return torch.ops.vllm.mhc_pre_tilelang(
             residual,
             fn,
@@ -76,6 +48,8 @@ class MHCPreOp(CustomOp):
             hc_post_mult_value,
             sinkhorn_repeat,
             n_splits,
+            norm_weight,
+            norm_eps,
         )
 
     def forward_hip(
@@ -90,32 +64,38 @@ class MHCPreOp(CustomOp):
         hc_post_mult_value: float,
         sinkhorn_repeat: int,
         n_splits: int = 1,
+        norm_weight: torch.Tensor | None = None,
+        norm_eps: float = 0.0,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        hidden_size = residual.shape[-1]
-        if hidden_size % 256 == 0:
-            return torch.ops.vllm.mhc_pre_aiter(
-                residual,
-                fn,
-                hc_scale,
-                hc_base,
-                rms_eps,
-                hc_pre_eps,
-                hc_sinkhorn_eps,
-                hc_post_mult_value,
-                sinkhorn_repeat,
-            )
-        else:
-            return mhc_kernels.mhc_pre_torch(
-                residual,
-                fn,
-                hc_scale,
-                hc_base,
-                rms_eps,
-                hc_pre_eps,
-                hc_sinkhorn_eps,
-                hc_post_mult_value,
-                sinkhorn_repeat,
-            )
+        # TODO: Reenable aiter after we are at the aiter
+        # version that has this bugfix
+        # https://github.com/ROCm/aiter/commit/b639cb63bcac4672dce33a731fad042a65cb3649
+        # It has accuracy problem at large number of tokens.
+        # hidden_size = residual.shape[-1]
+        # if hidden_size % 256 == 0:
+        #     return torch.ops.vllm.mhc_pre_aiter(
+        #         residual,
+        #         fn,
+        #         hc_scale,
+        #         hc_base,
+        #         rms_eps,
+        #         hc_pre_eps,
+        #         hc_sinkhorn_eps,
+        #         hc_post_mult_value,
+        #         sinkhorn_repeat,
+        #     )
+        # else:
+        return mhc_kernels.mhc_pre_torch(
+            residual,
+            fn,
+            hc_scale,
+            hc_base,
+            rms_eps,
+            hc_pre_eps,
+            hc_sinkhorn_eps,
+            hc_post_mult_value,
+            sinkhorn_repeat,
+        )
 
     def forward_native(self, *args, **kwargs):
         raise NotImplementedError("Native implementation of mhc_pre is not available")
@@ -143,16 +123,6 @@ class MHCPostOp(CustomOp):
         post_layer_mix: torch.Tensor,
         comb_res_mix: torch.Tensor,
     ) -> torch.Tensor:
-        if torch.compiler.is_compiling():
-            return torch.ops.vllm.mhc_post_tilelang(
-                x, residual, post_layer_mix, comb_res_mix
-            )
-
-        from vllm.v1.attention.backends.mla.b12x_integration import b12x_mhc_post
-
-        b12x_out = b12x_mhc_post(x, residual, post_layer_mix, comb_res_mix)
-        if b12x_out is not None:
-            return b12x_out
         return torch.ops.vllm.mhc_post_tilelang(
             x, residual, post_layer_mix, comb_res_mix
         )
@@ -164,71 +134,28 @@ class MHCPostOp(CustomOp):
         post_layer_mix: torch.Tensor,
         comb_res_mix: torch.Tensor,
     ) -> torch.Tensor:
-        hidden_size = residual.shape[-1]
-        if hidden_size % 256 == 0:
-            return torch.ops.vllm.mhc_post_aiter(
-                x,
-                residual,
-                post_layer_mix,
-                comb_res_mix,
-            )
-        else:
-            return mhc_kernels.mhc_post_torch(
-                x,
-                residual,
-                post_layer_mix,
-                comb_res_mix,
-            )
+        # TODO: Reenable aiter after we are at the aiter
+        # version that has this bugfix
+        # https://github.com/ROCm/aiter/commit/b639cb63bcac4672dce33a731fad042a65cb3649
+        # It has accuracy problem at large number of tokens.
+        # hidden_size = residual.shape[-1]
+        # if hidden_size % 256 == 0:
+        #     return torch.ops.vllm.mhc_post_aiter(
+        #         x,
+        #         residual,
+        #         post_layer_mix,
+        #         comb_res_mix,
+        #     )
+        # else:
+        return mhc_kernels.mhc_post_torch(
+            x,
+            residual,
+            post_layer_mix,
+            comb_res_mix,
+        )
 
     def forward_native(self, *args, **kwargs):
         raise NotImplementedError("Native implementation of mhc_post is not available")
-
-
-# ``@torch.compile`` on the CUDA HC head reduction is necessary for accuracy
-# as well as performance — upstream a8887c208 ("[Bugfix] [ROCm] [DSV4] [Perf]
-# Add aiter mhc support", #41946) refactored ``hc_head`` from a free
-# function into ``HCHeadOp(CustomOp)`` and dropped the decorator from the
-# CUDA path while keeping it on ``forward_hip``. The drop caused a measured
-# ~7 pp regression in DSv4-Flash MTP=2 spec acceptance on SM12x (mt-bench
-# c=1, 67.6 % → 59.8 %).
-#
-# Decorating the ``forward_cuda`` method directly trips
-# ``torch._dynamo.exc.Unsupported: failed to bind arguments when attempting
-# to inline forward_cuda`` whenever the outer model is wrapped by
-# ``@support_torch_compile`` (which is the no-MTP path on SM12x): dynamo
-# tries to inline the bound method through ``CustomOp._forward_method`` and
-# can't reconcile the ``self`` parameter. Keeping the body as a free
-# function — the layout that existed pre-#41946 — sidesteps the bind
-# failure while preserving the spec-acceptance recovery.
-@torch.compile(backend=current_platform.simple_compile_backend)
-def _hc_head_cuda_impl(
-    hidden_states: torch.Tensor,
-    hc_fn: torch.Tensor,
-    hc_scale: torch.Tensor,
-    hc_base: torch.Tensor,
-    rms_norm_eps: float,
-    hc_eps: float,
-) -> torch.Tensor:
-    hc_mult, hidden_size = hidden_states.shape[-2:]
-    outer_shape = hidden_states.shape[:-2]
-    hs_flat = hidden_states.view(-1, hc_mult, hidden_size)
-    num_tokens = hs_flat.shape[0]
-
-    out = torch.empty(
-        num_tokens, hidden_size, dtype=torch.bfloat16, device=hidden_states.device
-    )
-    torch.ops.vllm.hc_head_fused_kernel_tilelang(
-        hs_flat,
-        hc_fn,
-        hc_scale,
-        hc_base,
-        out,
-        hidden_size,
-        rms_norm_eps,
-        hc_eps,
-        hc_mult,
-    )
-    return out.view(*outer_shape, hidden_size)
 
 
 # --8<-- [start:hc_head]
@@ -255,14 +182,26 @@ class HCHeadOp(CustomOp):
         rms_norm_eps: float,
         hc_eps: float,
     ) -> torch.Tensor:
-        return _hc_head_cuda_impl(
-            hidden_states,
+        hc_mult, hidden_size = hidden_states.shape[-2:]
+        outer_shape = hidden_states.shape[:-2]
+        hs_flat = hidden_states.view(-1, hc_mult, hidden_size)
+        num_tokens = hs_flat.shape[0]
+
+        out = torch.empty(
+            num_tokens, hidden_size, dtype=torch.bfloat16, device=hidden_states.device
+        )
+        torch.ops.vllm.hc_head_fused_kernel_tilelang(
+            hs_flat,
             hc_fn,
             hc_scale,
             hc_base,
+            out,
+            hidden_size,
             rms_norm_eps,
             hc_eps,
+            hc_mult,
         )
+        return out.view(*outer_shape, hidden_size)
 
     def forward_hip(
         self,
@@ -329,46 +268,9 @@ class MHCFusedPostPreOp(CustomOp):
         sinkhorn_repeat: int,
         n_splits: int = 1,
         tile_n: int = 1,
+        norm_weight: torch.Tensor | None = None,
+        norm_eps: float = 0.0,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        if torch.compiler.is_compiling():
-            return torch.ops.vllm.mhc_fused_post_pre_tilelang(
-                x,
-                residual,
-                post_layer_mix,
-                comb_res_mix,
-                fn,
-                hc_scale,
-                hc_base,
-                rms_eps,
-                hc_pre_eps,
-                hc_sinkhorn_eps,
-                hc_post_mult_value,
-                sinkhorn_repeat,
-                n_splits,
-                tile_n,
-            )
-
-        from vllm.v1.attention.backends.mla.b12x_integration import (
-            b12x_mhc_post,
-            b12x_mhc_pre,
-        )
-
-        b12x_residual = b12x_mhc_post(x, residual, post_layer_mix, comb_res_mix)
-        if b12x_residual is not None:
-            b12x_pre = b12x_mhc_pre(
-                b12x_residual,
-                fn,
-                hc_scale,
-                hc_base,
-                rms_eps=rms_eps,
-                hc_pre_eps=hc_pre_eps,
-                hc_sinkhorn_eps=hc_sinkhorn_eps,
-                hc_post_mult_value=hc_post_mult_value,
-                sinkhorn_repeat=sinkhorn_repeat,
-            )
-            if b12x_pre is not None:
-                next_post, next_comb, layer_input = b12x_pre
-                return b12x_residual, next_post, next_comb, layer_input
         return torch.ops.vllm.mhc_fused_post_pre_tilelang(
             x,
             residual,
@@ -384,6 +286,8 @@ class MHCFusedPostPreOp(CustomOp):
             sinkhorn_repeat,
             n_splits,
             tile_n,
+            norm_weight,
+            norm_eps,
         )
 
     def forward_hip(self, *args, **kwargs):

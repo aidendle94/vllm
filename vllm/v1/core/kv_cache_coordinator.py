@@ -520,9 +520,10 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         # aligned region, SWA groups only consult a subset of blocks per
         # ``lcm_block_size``-segment so the unused blocks also stay out of the
         # prefix-cache hash map.
-        num_computed_tokens = (
-            num_computed_tokens // self.lcm_block_size * self.lcm_block_size
-        )
+        # NOTE: vllm PR #41834 (e6c46a50fb "Keep hybrid prefix cache tail
+        # blocks") removes the lcm_block_size truncation here: for hybrid KV
+        # (DSV4 MLA + sparse indexer) it dropped tail blocks so nothing became
+        # reusable (0 prefix-cache hits). Managers handle their own alignment.
         for manager in self.single_type_managers:
             manager.cache_blocks(
                 request,

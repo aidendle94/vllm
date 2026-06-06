@@ -255,7 +255,7 @@ def silu_mul_quant_fp8_packed_triton(
     if output_q is None:
         output_q = torch.empty((M, N_2), dtype=fp8_dtype, device=input.device)
 
-    output_scale_packed = torch.zeros(
+    output_scale_packed = torch.empty(
         (num_packed_groups, tma_aligned_M),
         dtype=torch.int32,
         device=input.device,
@@ -573,7 +573,7 @@ def per_token_group_quant_fp8(
         shape = x.shape[:-1] + (x.shape[-1] // group_size,)
         x_s = torch.empty(shape, device=x.device, dtype=torch.float32)
 
-    # prefer CUDA kernel if available
+    # prefer CUDA/XPU kernel if available
     # TODO(bnell): this causes some fp8 moe test to fail.
     if current_platform.is_cuda() and x.is_contiguous():
         torch.ops._C.per_token_group_fp8_quant(
@@ -587,6 +587,12 @@ def per_token_group_quant_fp8(
             use_ue8m0,
             column_major_scales,
             tma_aligned_scales,
+        )
+        return x_q, x_s
+
+    if current_platform.is_xpu() and x.is_contiguous():
+        torch.ops._C.per_token_group_fp8_quant(
+            x, x_q, x_s, group_size, eps, fp8_min, fp8_max, use_ue8m0
         )
         return x_q, x_s
 
@@ -832,35 +838,6 @@ def get_w8a8_block_fp8_configs(
     return None
 
 
-def _get_default_w8a8_block_fp8_config(
-    M: int,
-    block_n: int,
-    block_k: int,
-) -> dict[str, Any]:
-    # Block-wise quant: BLOCK_SIZE_N must be divisible by block_n and
-    # BLOCK_SIZE_K must be divisible by block_k.
-    # M-aware tuning for low-M decode: BLOCK_SIZE_M=64 wastes most of the
-    # M-dim for single-request decode and short MTP-style draft batches. SM12x
-    # keeps benefiting from the low-M tile through M=32 on DeepSeek V4 shapes.
-    capability = current_platform.get_device_capability()
-    capability_major = getattr(capability, "major", None)
-    if capability_major is None and capability is not None:
-        capability_major = capability[0]
-    low_m_limit = 32 if capability_major == 12 else 8
-    if low_m_limit >= M:
-        block_m, num_stages = 16, (2 if current_platform.is_rocm() else 3)
-    else:
-        block_m, num_stages = 64, 2
-    return {
-        "BLOCK_SIZE_M": block_m,
-        "BLOCK_SIZE_N": block_n,
-        "BLOCK_SIZE_K": block_k,
-        "GROUP_SIZE_M": 32,
-        "num_warps": 4,
-        "num_stages": num_stages,
-    }
-
-
 def w8a8_triton_block_scaled_mm(
     A: torch.Tensor,
     B: torch.Tensor,
@@ -890,7 +867,7 @@ def w8a8_triton_block_scaled_mm(
     # Triton cannot currently bind E8M0 scale tensors directly. On ROCm,
     # DeepSeek-V4 checkpoints store block scales in exponent-only E8M0 format,
     # so decode them to fp32 before launching the kernel.
-    if current_platform.is_rocm():
+    if current_platform.is_rocm() or current_platform.is_xpu():
         if As.dtype == torch.float8_e8m0fnu:
             As = _upcast_e8m0_to_fp32(As).contiguous()
         if Bs.dtype == torch.float8_e8m0fnu:
@@ -905,12 +882,6 @@ def w8a8_triton_block_scaled_mm(
     N, K = B.shape
     assert triton.cdiv(N, block_n) == Bs.shape[0]
     assert triton.cdiv(K, block_k) == Bs.shape[1]
-    e8m0_dtype = getattr(torch, "float8_e8m0fnu", None)
-    if e8m0_dtype is not None:
-        if As.dtype == e8m0_dtype:
-            As = _upcast_e8m0_to_fp32(As)
-        if Bs.dtype == e8m0_dtype:
-            Bs = _upcast_e8m0_to_fp32(Bs)
 
     C_shape = A.shape[:-1] + (N,)
     C = A.new_empty(C_shape, dtype=output_dtype)
@@ -920,7 +891,17 @@ def w8a8_triton_block_scaled_mm(
         # Get the optimal config if there is one
         config = configs[min(configs.keys(), key=lambda x: abs(x - M))]
     else:
-        config = _get_default_w8a8_block_fp8_config(M, block_size[0], block_size[1])
+        # Default config
+        # Block-wise quant: BLOCK_SIZE_N must be divisible by block_size[0]
+        # BLOCK_SIZE_K must be divisible by block_size[1]
+        config = {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": block_size[0],
+            "BLOCK_SIZE_K": block_size[1],
+            "GROUP_SIZE_M": 32,
+            "num_warps": 4,
+            "num_stages": 2,
+        }
 
     def grid(META):
         return (
@@ -1255,8 +1236,6 @@ def create_fp8_scale_parameter(
 
     if dtype == torch.float32:
         scale[:] = torch.finfo(torch.float32).min
-    elif dtype == getattr(torch, "float8_e8m0fnu", None):
-        scale[:] = 0
     set_weight_attrs(scale, {"scale_type": "weight_scale"})
     return scale
 

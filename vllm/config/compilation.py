@@ -135,7 +135,9 @@ class PassConfig:
     fuse_allreduce_rms: bool = None  # type: ignore[assignment]
     """Enable flashinfer allreduce fusion."""
     fuse_minimax_qk_norm: bool = None  # type: ignore[assignment]
-    """Enable fused allreduce+RMSNorm for MiniMax QK norm."""
+    """Deprecated. The MiniMax QK norm fusion is now applied automatically at
+    runtime (see `MiniMaxText01RMSNormTP.forward_qkv`). This flag is kept for
+    backward compatibility and has no effect; it will be removed in v0.23."""
     enable_qk_norm_rope_fusion: bool = None  # type: ignore[assignment]
     """Enable fused Q/K RMSNorm + RoPE pass."""
     fuse_rope_kvcache_cat_mla: bool = None  # type: ignore[assignment]
@@ -294,6 +296,13 @@ class PassConfig:
                 "current platform is not CUDA or ROCm. The fusion will be disabled."
             )
             self.fuse_rope_kvcache_cat_mla = False
+        if self.fuse_minimax_qk_norm is not None:
+            logger.warning_once(
+                "`fuse_minimax_qk_norm` is deprecated and has no effect; "
+                "the MiniMax QK norm fusion is now applied automatically at "
+                "runtime when its conditions are met. This flag will be "
+                "removed in v0.23."
+            )
 
     def log_enabled_passes(self) -> None:
         """
@@ -752,14 +761,13 @@ class CompilationConfig:
         "vllm::short_conv",
         "vllm::linear_attention",
         "vllm::plamo2_mamba_mixer",
-        "vllm::gdn_attention_core",
+        "vllm::qwen_gdn_attention_core",
         "vllm::gdn_attention_core_xpu",
         "vllm::olmo_hybrid_gdn_full_forward",
         "vllm::kda_attention",
         "vllm::sparse_attn_indexer",
         "vllm::rocm_aiter_sparse_attn_indexer",
         "vllm::deepseek_v4_attention",
-        "vllm::deepseek_v4_fp8_einsum",
     ]
 
     def compute_hash(self) -> str:
@@ -1492,16 +1500,6 @@ class CompilationConfig:
                 if round_up(size, multiple_of) <= self.max_cudagraph_capture_size
             )
         )
-        # Spec decode uniform decode graphs are shaped by request count
-        # (`num_reqs * (1 + num_speculative_tokens)`). Keep small interactive
-        # request counts exact so FULL decode graphs do not replay against
-        # padded virtual requests.
-        small_decode_sizes = {
-            multiple_of * num_reqs
-            for num_reqs in range(1, 33)
-            if multiple_of * num_reqs <= self.max_cudagraph_capture_size
-        }
-        rounded_sizes = sorted(set(rounded_sizes) | small_decode_sizes)
 
         if len(rounded_sizes) == 0 and multiple_of <= self.max_cudagraph_capture_size:
             # if one valid but would be round_down use that

@@ -120,6 +120,16 @@ def _get_backend_priorities(
                 AttentionBackendEnum.TRITON_MLA,
                 *sparse_backends,
             ]
+        elif device_capability.major == 12:
+            # Consumer Blackwell (SM120 / SM121). The only available sparse-MLA
+            # path is SPARSE_MLA_SM120 (flashinfer V32 v2). The non-sparse MLA
+            # backends below all reject SM120 in their own
+            # supports_compute_capability, but we list them so the failure
+            # reasons surface nicely.
+            return [
+                AttentionBackendEnum.TRITON_MLA,
+                AttentionBackendEnum.SPARSE_MLA_SM120,
+            ]
         else:
             return [
                 AttentionBackendEnum.FLASH_ATTN_MLA,
@@ -201,6 +211,12 @@ class CudaPlatformBase(Platform):
     @classmethod
     def get_device_capability(cls, device_id: int = 0) -> DeviceCapability | None:
         raise NotImplementedError
+
+    @classmethod
+    def get_cuda_runtime_major(cls) -> int:
+        """Major ``torch.version.cuda`` version, or ``0`` if undetermined."""
+        major = (torch.version.cuda or "0").split(".", 1)[0]
+        return int(major) if major.isdigit() else 0
 
     @classmethod
     def get_device_name(cls, device_id: int = 0) -> str:
@@ -524,8 +540,8 @@ class CudaPlatformBase(Platform):
         dst_block_indices: torch.Tensor,
     ) -> None:
         """Copy blocks from src_cache to dst_cache on GPU."""
-        _src_cache = src_cache[:, src_block_indices]
-        dst_cache[:, dst_block_indices] = _src_cache.to(dst_cache.device)
+        _src_cache = src_cache[src_block_indices]
+        dst_cache[dst_block_indices] = _src_cache.to(dst_cache.device)
 
     @classmethod
     def swap_out_blocks_to_host(
@@ -536,8 +552,8 @@ class CudaPlatformBase(Platform):
         dst_block_indices: torch.Tensor,
     ) -> None:
         """Copy blocks from GPU to host (CPU)."""
-        _src_cache = src_cache[:, src_block_indices]
-        dst_cache[:, dst_block_indices] = _src_cache.cpu()
+        _src_cache = src_cache[src_block_indices]
+        dst_cache[dst_block_indices] = _src_cache.cpu()
 
     @classmethod
     def support_hybrid_kv_cache(cls) -> bool:
@@ -550,7 +566,7 @@ class CudaPlatformBase(Platform):
     @classmethod
     def support_deep_gemm(cls) -> bool:
         """Currently, only Hopper and Blackwell GPUs are supported."""
-        return cls.is_device_capability(90) or cls.is_device_capability_family(100)
+        return cls.is_device_capability(90) or cls.is_device_capability_family(100) or cls.is_device_capability_family(120)
 
     @classmethod
     def is_integrated_gpu(cls, device_id: int = 0) -> bool:

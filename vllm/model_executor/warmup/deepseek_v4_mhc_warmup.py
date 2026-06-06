@@ -1,13 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Warm up DeepSeek V4 mHC TileLang kernels before serving requests."""
+"""Warm up DeepSeek V4 mHC kernels before serving requests.
+
+Ported from lucifer1004/vllm-jasl with the two env-var knobs removed
+(`VLLM_ENABLE_DEEPSEEK_V4_MHC_WARMUP`, `VLLM_DEEPSEEK_V4_MHC_WARMUP_TOKEN_SIZES`).
+Gating is intrinsic: non-DSv4 models and layers without hc_* attributes
+return early, so the warmup is a no-op except where it's needed.
+"""
 
 import time
 from collections.abc import Iterable
 
 import torch
 
-import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.tracing import instrument
 from vllm.utils.math_utils import cdiv
@@ -16,21 +21,7 @@ logger = init_logger(__name__)
 
 _AUTO_WARMUP_MAX_TOKENS = 16_384
 _DEFAULT_TOKEN_SIZE_CANDIDATES = (
-    1,
-    2,
-    4,
-    8,
-    16,
-    32,
-    64,
-    128,
-    256,
-    512,
-    1024,
-    2048,
-    4096,
-    8192,
-    16_384,
+    1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16_384,
 )
 
 
@@ -62,28 +53,16 @@ def _normalize_token_sizes(
 def _select_mhc_warmup_token_sizes(
     *,
     max_tokens: int,
-    hidden_size: int,
-    hc_mult: int,
-    num_sms: int,
-    requested_token_sizes: list[int] | None,
     cudagraph_capture_sizes: list[int],
 ) -> list[int]:
     if max_tokens <= 0:
         return []
 
-    if requested_token_sizes is None:
-        max_auto_tokens = min(max_tokens, _AUTO_WARMUP_MAX_TOKENS)
-        candidates = list(_DEFAULT_TOKEN_SIZE_CANDIDATES)
-        candidates.extend(cudagraph_capture_sizes)
-        candidates.append(max_auto_tokens)
-        candidates = _normalize_token_sizes(candidates, max_tokens=max_auto_tokens)
-    else:
-        candidates = _normalize_token_sizes(
-            requested_token_sizes,
-            max_tokens=max_tokens,
-        )
-
-    return candidates
+    max_auto_tokens = min(max_tokens, _AUTO_WARMUP_MAX_TOKENS)
+    candidates = list(_DEFAULT_TOKEN_SIZE_CANDIDATES)
+    candidates.extend(cudagraph_capture_sizes)
+    candidates.append(max_auto_tokens)
+    return _normalize_token_sizes(candidates, max_tokens=max_auto_tokens)
 
 
 def _find_first_mhc_layer(model: torch.nn.Module) -> torch.nn.Module | None:
@@ -117,13 +96,6 @@ def _find_deepseek_v4_model(model: torch.nn.Module) -> torch.nn.Module | None:
         ):
             return module
     return None
-
-
-def _get_cuda_num_sms(device: torch.device) -> int:
-    index = device.index
-    if index is None:
-        index = torch.accelerator.current_device_index()
-    return torch.cuda.get_device_properties(index).multi_processor_count
 
 
 def _warmup_layer_mhc(
@@ -161,14 +133,11 @@ def _warmup_hc_head(
     model: torch.nn.Module,
     token_sizes: list[int],
 ) -> None:
-    if not hasattr(model, "_mtp_hidden_buffer"):
-        return
-
-    # Upstream (a8887c208 "[DSV4] aiter mhc support (ROCm)") refactored
-    # ``hc_head`` from a free function exported by ``deepseek_v4`` into the
-    # ``HCHeadOp`` :class:`CustomOp` instance attached to the model as
-    # ``hc_head_op``. We call through that instance so the warmup exercises
-    # the same dispatched implementation as the inference path.
+    # Upstream a8887c208 ("[DSV4] aiter mhc support (ROCm)") refactored
+    # ``hc_head`` from a free function into the ``HCHeadOp`` CustomOp
+    # instance attached to the model as ``hc_head_op``. We call through
+    # that instance so the warmup exercises the same dispatched
+    # implementation as the inference path.
     hc_head_op = getattr(model, "hc_head_op", None)
     if hc_head_op is None:
         return
@@ -203,9 +172,6 @@ def deepseek_v4_mhc_warmup(
     max_tokens: int,
     cudagraph_capture_sizes: list[int] | None = None,
 ) -> None:
-    if not envs.VLLM_ENABLE_DEEPSEEK_V4_MHC_WARMUP:
-        return
-
     # Cheap model-type gate before walking ``model.modules()``. The class
     # walk below is O(num_layers) and shows up in startup time on very
     # large checkpoints; bail out for any model that is not DeepSeek V4.
@@ -223,13 +189,8 @@ def deepseek_v4_mhc_warmup(
         return
 
     deepseek_model = _find_deepseek_v4_model(model)
-    num_sms = _get_cuda_num_sms(device)
     token_sizes = _select_mhc_warmup_token_sizes(
         max_tokens=max_tokens,
-        hidden_size=int(layer.hidden_size),
-        hc_mult=int(layer.hc_mult),
-        num_sms=num_sms,
-        requested_token_sizes=envs.VLLM_DEEPSEEK_V4_MHC_WARMUP_TOKEN_SIZES,
         cudagraph_capture_sizes=cudagraph_capture_sizes or [],
     )
     if not token_sizes:
@@ -237,7 +198,7 @@ def deepseek_v4_mhc_warmup(
 
     started = time.perf_counter()
     logger.info(
-        "Warming up DeepSeek V4 mHC TileLang kernels for token sizes: %s",
+        "Warming up DeepSeek V4 mHC kernels for token sizes: %s",
         token_sizes,
     )
     with torch.inference_mode():
@@ -246,6 +207,6 @@ def deepseek_v4_mhc_warmup(
             _warmup_hc_head(deepseek_model, token_sizes)
         torch.accelerator.synchronize()
     logger.info(
-        "DeepSeek V4 mHC TileLang warmup finished in %.2f seconds.",
+        "DeepSeek V4 mHC warmup finished in %.2f seconds.",
         time.perf_counter() - started,
     )

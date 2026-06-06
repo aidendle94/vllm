@@ -31,6 +31,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kFp8Dynamic128Sym,
     kFp8StaticTensorSym,
+    kMxfp4Dynamic,
     kMxfp4Static,
     kMxfp8Dynamic,
 )
@@ -58,6 +59,8 @@ if has_triton_kernels():
 
 class Mxfp4MoeBackend(Enum):
     NONE = "None"
+    # B12X native MXFP4 W4A16 backend (SM120)
+    B12X = "B12X"
     # DeepGEMM FP8xFP4 backend (SM100+)
     DEEPGEMM_MXFP4 = "DEEPGEMM_MXFP4"
     # FlashInfer TRTLLM backends
@@ -66,8 +69,6 @@ class Mxfp4MoeBackend(Enum):
     # FlashInfer CUTLASS backends
     FLASHINFER_CUTLASS_MXFP4_MXFP8 = "FLASHINFER_CUTLASS_MXFP4_MXFP8"
     FLASHINFER_CUTLASS_MXFP4_BF16 = "FLASHINFER_CUTLASS_MXFP4_BF16"
-    # FlashInfer B12x SM12x backend
-    FLASHINFER_B12X_MXFP4_BF16 = "FLASHINFER_B12X_MXFP4_BF16"
     # Marlin
     BATCHED_MARLIN = "BATCHED_MARLIN"
     MARLIN = "MARLIN"
@@ -76,11 +77,14 @@ class Mxfp4MoeBackend(Enum):
     # Keep the legacy name as an alias while the ROCm split backend rename settles.
     AITER = "AITER_MXFP4_BF16"
     AITER_MXFP4_FP8 = "AITER_MXFP4_FP8"  # W4A8: triton kernel
+    AITER_MXFP4_MXFP4 = "AITER_MXFP4_MXFP4"  # W4A4: CK kernel
     # Triton
     TRITON = "TRITON"
     TRITON_UNFUSED = "TRITON_UNFUSED"
     # XPU
     XPU = "XPU"
+    # CPU
+    CPU = "CPU"
     # Emulation
     EMULATION = "EMULATION"
     # Humming
@@ -91,6 +95,7 @@ class Mxfp4MoeBackend(Enum):
 AITER_BACKENDS = (
     Mxfp4MoeBackend.AITER_MXFP4_BF16,
     Mxfp4MoeBackend.AITER_MXFP4_FP8,
+    Mxfp4MoeBackend.AITER_MXFP4_MXFP4,
 )
 
 
@@ -109,7 +114,12 @@ TRITON_BACKENDS = (
 def backend_to_kernel_cls(
     backend: Mxfp4MoeBackend,
 ) -> list[type[mk.FusedMoEExperts]]:
-    if backend == Mxfp4MoeBackend.DEEPGEMM_MXFP4:
+    if backend == Mxfp4MoeBackend.B12X:
+        from vllm.model_executor.layers.fused_moe.b12x_moe import B12xExperts
+
+        return [B12xExperts]
+
+    elif backend == Mxfp4MoeBackend.DEEPGEMM_MXFP4:
         from vllm.model_executor.layers.fused_moe.experts.deep_gemm_moe import (
             DeepGemmFP4Experts,
         )
@@ -137,13 +147,6 @@ def backend_to_kernel_cls(
         )
 
         return [FlashInferExperts]
-
-    elif backend == Mxfp4MoeBackend.FLASHINFER_B12X_MXFP4_BF16:
-        from vllm.model_executor.layers.fused_moe.experts.flashinfer_b12x_moe import (
-            FlashInferB12xW4A16Experts,
-        )
-
-        return [FlashInferB12xW4A16Experts]
 
     elif backend == Mxfp4MoeBackend.TRITON:
         from vllm.model_executor.layers.fused_moe.experts.gpt_oss_triton_kernels_moe import (  # noqa: E501
@@ -202,10 +205,22 @@ def backend_to_kernel_cls(
 
         return [AiterW4A8ExpertsMonolithic]
 
+    elif backend == Mxfp4MoeBackend.AITER_MXFP4_MXFP4:
+        from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
+            AiterExperts,
+        )
+
+        return [AiterExperts]
+
     elif backend == Mxfp4MoeBackend.XPU:
         from vllm.model_executor.layers.fused_moe.experts.xpu_moe import XPUExpertsMXFp4
 
         return [XPUExpertsMXFp4]
+
+    elif backend == Mxfp4MoeBackend.CPU:
+        from vllm.model_executor.layers.fused_moe.experts.cpu_moe import CPUExpertsMxfp4
+
+        return [CPUExpertsMxfp4]
 
     elif backend == Mxfp4MoeBackend.EMULATION:
         from vllm.model_executor.layers.fused_moe.experts.ocp_mx_emulation_moe import (
@@ -225,6 +240,7 @@ def map_mxfp4_backend(runner_backend: MoEBackend) -> list[Mxfp4MoeBackend]:
     via ``activation_key`` and ``is_supported_config``.
     """
     mapping: dict[str, list[Mxfp4MoeBackend]] = {
+        "b12x": [Mxfp4MoeBackend.B12X],
         "deep_gemm": [Mxfp4MoeBackend.DEEPGEMM_MXFP4],
         "flashinfer_trtllm": [
             Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_BF16,
@@ -236,7 +252,6 @@ def map_mxfp4_backend(runner_backend: MoEBackend) -> list[Mxfp4MoeBackend]:
             Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8,
         ],
         "flashinfer_cutlass_afp8": [Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8],
-        "flashinfer_b12x": [Mxfp4MoeBackend.FLASHINFER_B12X_MXFP4_BF16],
         "triton": [Mxfp4MoeBackend.TRITON],
         "triton_unfused": [Mxfp4MoeBackend.TRITON_UNFUSED],
         "humming": [Mxfp4MoeBackend.HUMMING],
@@ -244,9 +259,12 @@ def map_mxfp4_backend(runner_backend: MoEBackend) -> list[Mxfp4MoeBackend]:
         "aiter": [
             Mxfp4MoeBackend.AITER_MXFP4_BF16,
             Mxfp4MoeBackend.AITER_MXFP4_FP8,
+            Mxfp4MoeBackend.AITER_MXFP4_MXFP4,
         ],
         "aiter_mxfp4_fp8": [Mxfp4MoeBackend.AITER_MXFP4_FP8],
+        "aiter_mxfp4_mxfp4": [Mxfp4MoeBackend.AITER_MXFP4_MXFP4],
         "xpu": [Mxfp4MoeBackend.XPU],
+        "cpu": [Mxfp4MoeBackend.CPU],
         "emulation": [Mxfp4MoeBackend.EMULATION],
     }
     if backends := mapping.get(runner_backend):
@@ -265,6 +283,7 @@ def _get_priority_backends_for_gpt_oss() -> list[Mxfp4MoeBackend]:
         Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8,
         Mxfp4MoeBackend.AITER_MXFP4_BF16,
         Mxfp4MoeBackend.AITER_MXFP4_FP8,
+        Mxfp4MoeBackend.AITER_MXFP4_MXFP4,
         Mxfp4MoeBackend.TRITON,
         Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_BF16,
         Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8,
@@ -274,7 +293,6 @@ def _get_priority_backends_for_gpt_oss() -> list[Mxfp4MoeBackend]:
         Mxfp4MoeBackend.MARLIN,
         Mxfp4MoeBackend.BATCHED_MARLIN,
         Mxfp4MoeBackend.XPU,
-        Mxfp4MoeBackend.EMULATION,
     ]
     return _AVAILABLE_BACKENDS
 
@@ -287,6 +305,8 @@ def _get_priority_backends() -> list[Mxfp4MoeBackend]:
     """
     if current_platform.is_rocm():
         return [Mxfp4MoeBackend.AITER_MXFP4_BF16]
+    if current_platform.is_xpu():
+        return [Mxfp4MoeBackend.XPU]
     _AVAILABLE_BACKENDS = [
         Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8,
         Mxfp4MoeBackend.DEEPGEMM_MXFP4,
@@ -310,6 +330,8 @@ def _backend_activation_key(backend: Mxfp4MoeBackend) -> QuantKey | None:
         return kMxfp8Dynamic
     if backend == Mxfp4MoeBackend.AITER_MXFP4_FP8:
         return kFp8StaticTensorSym
+    if backend == Mxfp4MoeBackend.AITER_MXFP4_MXFP4:
+        return kMxfp4Dynamic
     return None  # BF16 activation
 
 
@@ -381,6 +403,7 @@ def _filter_by_activation(
             b
             for b in backends
             if _backend_activation_key(b) == requested_activation_key
+            or b == Mxfp4MoeBackend.EMULATION
         ]
     bf16 = [b for b in backends if _backend_activation_key(b) is None]
     return bf16 if bf16 else backends
@@ -448,19 +471,6 @@ def select_mxfp4_moe_backend(
     AVAILABLE_BACKENDS = _filter_by_activation(
         _get_priority_backends_for_gpt_oss(), requested_activation_key
     )
-
-    # Handle explicit FlashInfer MXFP4 BF16 configuration.
-    if (
-        envs.is_set("VLLM_USE_FLASHINFER_MOE_B12X_W4A16")
-        and envs.VLLM_USE_FLASHINFER_MOE_B12X_W4A16
-    ):
-        return _return_or_raise(
-            Mxfp4MoeBackend.FLASHINFER_B12X_MXFP4_BF16,
-            config,
-            kMxfp4Static,
-            None,
-            activation_format,
-        )
 
     # Handle explicit FlashInfer MXFP4 BF16 configuration.
     if envs.is_set("VLLM_USE_FLASHINFER_MOE_MXFP4_BF16"):
@@ -558,9 +568,25 @@ def select_mxfp4_moe_backend(
             activation_format,
         )
 
+    if current_platform.is_cpu():
+        backend = Mxfp4MoeBackend.CPU
+        logger.info_once(_make_log_backend(backend))
+        return _return_or_raise(
+            Mxfp4MoeBackend.CPU,
+            config,
+            kMxfp4Static,
+            None,
+            activation_format,
+        )
+
     if current_platform.is_cuda() or current_platform.is_rocm():
         raise NotImplementedError(
-            "No MXFP4 MoE backend supports the deployment configuration."
+            "No MXFP4 MoE backend supports the deployment configuration. "
+            f"weight_key=kMxfp4Static, activation_key={activation_key}. "
+            "Native backends require specific hardware. "
+            "Set `VLLM_LOGGING_LEVEL=DEBUG` to see detailed unsupported reasons. "
+            "To use the emulation backend for research/debugging, pass "
+            "--moe-backend emulation."
         )
 
     return Mxfp4MoeBackend.NONE, None
@@ -582,6 +608,15 @@ def select_deepseek_v4_mxfp4_moe_backend(
     # Honor explicit moe_backend (e.g. "marlin", "triton_unfused") before
     # falling back to the auto priority list.
     runner_backend = config.moe_backend
+    if runner_backend == "auto" and envs.VLLM_USE_B12X_MOE:
+        return _return_or_raise(
+            Mxfp4MoeBackend.B12X,
+            config,
+            kMxfp4Static,
+            None,
+            activation_format,
+            scope="local",
+        )
     if runner_backend != "auto":
         requested_backends = map_mxfp4_backend(runner_backend)
         if activation_format == mk.FusedMoEActivationFormat.BatchedExperts:
@@ -603,30 +638,6 @@ def select_deepseek_v4_mxfp4_moe_backend(
                 last_error = e
         assert last_error is not None
         raise last_error
-
-    if (
-        envs.is_set("VLLM_USE_FLASHINFER_MOE_B12X_W4A16")
-        and envs.VLLM_USE_FLASHINFER_MOE_B12X_W4A16
-    ):
-        return _return_or_raise(
-            Mxfp4MoeBackend.FLASHINFER_B12X_MXFP4_BF16,
-            config,
-            kMxfp4Static,
-            None,
-            activation_format,
-        )
-
-    if (
-        envs.is_set("VLLM_USE_FLASHINFER_MOE_MXFP4_MXFP8_CUTLASS")
-        and envs.VLLM_USE_FLASHINFER_MOE_MXFP4_MXFP8_CUTLASS
-    ):
-        return _return_or_raise(
-            Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8,
-            config,
-            kMxfp4Static,
-            kMxfp8Dynamic,
-            activation_format,
-        )
 
     # DeepSeek-V4 on ROCm is more accurate with the unfused Triton MXFP4 path
     # than the default AITER path. Prefer Triton-unfused for this routing mode,
@@ -664,6 +675,8 @@ def mxfp4_round_up_hidden_size_and_intermediate_size(
     backend: Mxfp4MoeBackend, hidden_size: int, intermediate_size: int
 ) -> tuple[int, int]:
     """Round up hidden_size and intermediate_size based on backend requirements."""
+    if backend == Mxfp4MoeBackend.B12X:
+        return hidden_size, intermediate_size
     if backend == Mxfp4MoeBackend.DEEPGEMM_MXFP4:
         # DeepGEMM requires M/N/K alignment
         intermediate_size = round_up(intermediate_size, 128)
@@ -680,72 +693,19 @@ def mxfp4_round_up_hidden_size_and_intermediate_size(
     elif backend in (
         Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_BF16,
         Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8,
-        Mxfp4MoeBackend.FLASHINFER_B12X_MXFP4_BF16,
     ):
         intermediate_size = round_up(intermediate_size, 128)
         hidden_size = round_up(hidden_size, 128)
     elif current_platform.is_rocm():
         intermediate_size = round_up(intermediate_size, 256)
         hidden_size = round_up(hidden_size, 256)
+    elif backend == Mxfp4MoeBackend.CPU:
+        # CPU AMX kernel uses BLOCK_N=32, align to 32
+        intermediate_size = round_up(intermediate_size, 32)
+        hidden_size = round_up(hidden_size, 32)
     else:
         intermediate_size = round_up(intermediate_size, 64)
     return hidden_size, intermediate_size
-
-
-def _e8m0_uint8_to_float32(sf: torch.Tensor) -> torch.Tensor:
-    return (sf.to(torch.int32) << 23).view(torch.float32)
-
-
-def _swizzle_flashinfer_w4a16_scales(
-    scales: torch.Tensor,
-    rows: int,
-    cols_blocks: int,
-) -> torch.Tensor:
-    rows_padded = round_up(rows, 128)
-    cols_padded = round_up(cols_blocks, 4)
-    padded = torch.zeros(
-        (rows_padded, cols_padded),
-        dtype=torch.float8_e4m3fn,
-        device=scales.device,
-    )
-    padded[:rows, :cols_blocks] = scales
-    swizzled = padded.reshape(rows_padded // 128, 4, 32, cols_padded // 4, 4)
-    swizzled = swizzled.permute(0, 3, 2, 1, 4).contiguous()
-    return swizzled.reshape(rows_padded, cols_padded)
-
-
-def _mxfp4_scales_to_flashinfer_w4a16(
-    scales: torch.Tensor,
-    *,
-    rows: int,
-    cols: int,
-) -> torch.Tensor:
-    if cols % 16 != 0:
-        raise ValueError(f"FlashInfer B12x W4A16 requires cols % 16 == 0, got {cols}")
-
-    scale_cols = scales.shape[-1]
-    if scales.dtype == torch.uint8:
-        scale_f32 = _e8m0_uint8_to_float32(scales)
-    else:
-        scale_f32 = scales.float()
-
-    if scale_cols == cols // 32:
-        scale_f32 = scale_f32.repeat_interleave(2, dim=-1)
-    elif scale_cols != cols // 16:
-        raise ValueError(
-            "FlashInfer B12x W4A16 expected MXFP4 scales with either "
-            f"{cols // 32} or {cols // 16} columns, got {scale_cols}."
-        )
-
-    finfo = torch.finfo(torch.float8_e4m3fn)
-    scale_f8 = torch.clamp(scale_f32, min=0.0, max=finfo.max).to(
-        torch.float8_e4m3fn
-    )
-    swizzled = [
-        _swizzle_flashinfer_w4a16_scales(scale_f8[e], rows, cols // 16)
-        for e in range(scale_f8.shape[0])
-    ]
-    return torch.stack(swizzled, dim=0).contiguous()
 
 
 def convert_gpt_oss_weight_to_mxfp4_moe_kernel_format(
@@ -768,16 +728,60 @@ def convert_gpt_oss_weight_to_mxfp4_moe_kernel_format(
 ]:
     """Convert loaded weights into backend-specific kernel format."""
 
+    if mxfp4_backend == Mxfp4MoeBackend.B12X:
+        return (
+            w13_weight.data,
+            w2_weight.data,
+            w13_weight_scale.data,
+            w2_weight_scale.data,
+            w13_bias,
+            w2_bias,
+        )
+
     if mxfp4_backend == Mxfp4MoeBackend.DEEPGEMM_MXFP4:
+        # Pack UE8M0 scales into the int32 layout DeepGEMM's SM100/SM120
+        # kernels consume directly. The fp32 legacy layout is 4× larger and
+        # spills ~13 GiB/rank on DSv4-Flash's 256-expert MoE.
         from vllm.model_executor.layers.quantization.utils.fp8_utils import (
             _upcast_e8m0_to_fp32,
         )
+        from vllm.utils.deep_gemm import transform_sf_into_required_layout
+
+        num_experts = w13_weight.shape[0]
+        intermediate_size_2 = w13_weight.shape[1]      # = intermediate*2
+        hidden_size = w13_weight.shape[2] * 2          # weight is FP4-packed
+        intermediate_size = w2_weight.shape[2] * 2     # weight is FP4-packed
+        block_n, block_k = 1, 32                       # MXFP4 block (per-row, K=32)
+
+        def _pack(ws_e8m0: torch.Tensor, mn: int, k: int) -> torch.Tensor:
+            ws_fp32 = _upcast_e8m0_to_fp32(ws_e8m0)
+            packed = transform_sf_into_required_layout(
+                sf=ws_fp32,
+                mn=mn,
+                k=k,
+                recipe=(1, block_n, block_k),
+                num_groups=num_experts,
+                is_sfa=False,
+            )
+            logger.warning(
+                "[DEEPGEMM_MXFP4 SF pack] ue8m0=%s/%s (%.1f MB) fp32=(%.1f MB) "
+                "packed=%s/%s (%.1f MB) reserved=%.1fGiB allocated=%.1fGiB",
+                tuple(ws_e8m0.shape), ws_e8m0.dtype,
+                ws_e8m0.numel() * ws_e8m0.element_size() / 1e6,
+                ws_fp32.numel() * ws_fp32.element_size() / 1e6,
+                tuple(packed.shape), packed.dtype,
+                packed.numel() * packed.element_size() / 1e6,
+                torch.cuda.memory_reserved() / 1e9,
+                torch.cuda.memory_allocated() / 1e9,
+            )
+            del ws_fp32
+            return packed
 
         return (
             w13_weight.data,
             w2_weight.data,
-            _upcast_e8m0_to_fp32(w13_weight_scale.data),
-            _upcast_e8m0_to_fp32(w2_weight_scale.data),
+            _pack(w13_weight_scale.data, intermediate_size_2, hidden_size),
+            _pack(w2_weight_scale.data, hidden_size, intermediate_size),
             w13_bias,
             w2_bias,
         )
@@ -1011,29 +1015,75 @@ def convert_gpt_oss_weight_to_mxfp4_moe_kernel_format(
         else:
             assert mxfp4_backend == Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_BF16
 
-            def _interleave_mxfp4_cutlass_sm90(w):
-                w_shape = w.shape
-                w_interleaved = w.reshape(w_shape[0], w_shape[1], (w_shape[2] // 4), 4)
-                w_interleaved = w_interleaved.permute(0, 2, 1, 3)
-                w_interleaved = w_interleaved.reshape(
-                    w_shape[0], w_shape[2] // 4, w_shape[1] * 4
-                )
-                return w_interleaved
+            from flashinfer.fused_moe import (
+                interleave_moe_scales_for_sm90_mixed_gemm,
+                interleave_moe_weights_for_sm90_mixed_gemm,
+            )
 
-            w31_scales = w13_scale_swapped.to(torch.uint8)
-            w31_scales_interleaved = _interleave_mxfp4_cutlass_sm90(w31_scales)
-
-            w2_scale = w2_weight_scale.data.to(torch.uint8)
-            w2_scale_interleaved = _interleave_mxfp4_cutlass_sm90(w2_scale)
+            w13_weight_interleaved = interleave_moe_weights_for_sm90_mixed_gemm(
+                w13_weight_swapped.contiguous(), "fp4"
+            )
+            w2_weight_interleaved = interleave_moe_weights_for_sm90_mixed_gemm(
+                w2_weight.contiguous(), "fp4"
+            )
+            w31_scales_interleaved = interleave_moe_scales_for_sm90_mixed_gemm(
+                w13_scale_swapped.to(torch.uint8)
+            )
+            w2_scale_interleaved = interleave_moe_scales_for_sm90_mixed_gemm(
+                w2_weight_scale.data.to(torch.uint8)
+            )
 
             return (
-                w13_weight_swapped,
-                w2_weight,
+                w13_weight_interleaved,
+                w2_weight_interleaved,
                 w31_scales_interleaved,
                 w2_scale_interleaved,
                 w13_bias_swapped,
                 w2_bias,
             )
+
+    elif mxfp4_backend == Mxfp4MoeBackend.AITER_MXFP4_MXFP4:
+        from vllm._aiter_ops import rocm_aiter_ops
+
+        if w13_bias is not None:
+            w13_bias = w13_bias.data.to(torch.float32)
+        if w2_bias is not None:
+            w2_bias = w2_bias.data.to(torch.float32)
+
+        # e8m0_shuffle on weight scales (GFX950 swizzle layout)
+        from aiter.utility.fp4_utils import e8m0_shuffle
+
+        s0, s1, _ = w13_weight_scale.shape
+        w13_weight_scale.data = e8m0_shuffle(w13_weight_scale.view(s0 * s1, -1)).view(
+            s0, s1, -1
+        )
+
+        s0, s1, _ = w2_weight_scale.shape
+        w2_weight_scale.data = e8m0_shuffle(w2_weight_scale.view(s0 * s1, -1)).view(
+            s0, s1, -1
+        )
+
+        # View as native FP4 dtype
+        fp4_dtype = getattr(torch, "float4_e2m1fn_x2", None)
+        if fp4_dtype is not None:
+            w13_weight.data = w13_weight.data.view(fp4_dtype)
+            w2_weight.data = w2_weight.data.view(fp4_dtype)
+
+        # Shuffle weights for AITER CK kernel
+        shuffled_w13, shuffled_w2 = rocm_aiter_ops.shuffle_weights(
+            w13_weight, w2_weight
+        )
+        shuffled_w13.is_shuffled = True
+        shuffled_w2.is_shuffled = True
+
+        return (
+            shuffled_w13,
+            shuffled_w2,
+            w13_weight_scale,
+            w2_weight_scale,
+            w13_bias,
+            w2_bias,
+        )
 
     elif mxfp4_backend == Mxfp4MoeBackend.AITER_MXFP4_BF16:
         from vllm._aiter_ops import rocm_aiter_ops
@@ -1199,6 +1249,31 @@ def convert_gpt_oss_weight_to_mxfp4_moe_kernel_format(
             w13_bias,
             w2_bias,
         )
+    elif mxfp4_backend == Mxfp4MoeBackend.CPU:
+        from vllm.model_executor.layers.fused_moe.experts.cpu_moe import (
+            prepare_mxfp4_moe_layer_for_cpu,
+        )
+
+        packed_w13, packed_w2, packed_w13_scale, packed_w2_scale = (
+            prepare_mxfp4_moe_layer_for_cpu(
+                w13_weight.data,
+                w2_weight.data,
+                w13_weight_scale.data,
+                w2_weight_scale.data,
+            )
+        )
+        if w13_bias is not None:
+            w13_bias = w13_bias.data.to(torch.float32)
+        if w2_bias is not None:
+            w2_bias = w2_bias.data.to(torch.float32)
+        return (
+            packed_w13,
+            packed_w2,
+            packed_w13_scale,
+            packed_w2_scale,
+            w13_bias,
+            w2_bias,
+        )
     elif mxfp4_backend == Mxfp4MoeBackend.EMULATION:
         # No additional transformation needed for emulation backend,
         # weights are dequantized on the fly in the experts class.
@@ -1237,22 +1312,51 @@ def convert_weight_to_mxfp4_moe_kernel_format(
 ]:
     """Convert loaded weights into backend-specific kernel format.
 
-    Supports DeepGEMM, TRTLLM MXFP8, CUTLASS MXFP8, Triton, Marlin, and
-    FlashInfer B12x backends.
+    Supports DeepGEMM, TRTLLM MXFP8, Triton and Marlin backends.
     """
 
-    if mxfp4_backend == Mxfp4MoeBackend.DEEPGEMM_MXFP4:
-        from vllm.model_executor.layers.quantization.utils.fp8_utils import (
-            _upcast_e8m0_to_fp32,
-        )
-
-        # Weights stay as uint8 packed FP4 — no layout change needed.
-        # Convert E8M0 uint8 scales to float32.
+    if mxfp4_backend == Mxfp4MoeBackend.B12X:
         return (
             w13_weight.data,
             w2_weight.data,
-            _upcast_e8m0_to_fp32(w13_weight_scale.data),
-            _upcast_e8m0_to_fp32(w2_weight_scale.data),
+            w13_weight_scale.data,
+            w2_weight_scale.data,
+            w13_bias,
+            w2_bias,
+        )
+
+    if mxfp4_backend == Mxfp4MoeBackend.DEEPGEMM_MXFP4:
+        # Pack UE8M0 scales into the int32 layout (see DEEPGEMM_MXFP4 branch
+        # above for the rationale).
+        from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+            _upcast_e8m0_to_fp32,
+        )
+        from vllm.utils.deep_gemm import transform_sf_into_required_layout
+
+        num_experts = w13_weight.shape[0]
+        intermediate_size_2 = w13_weight.shape[1]  # = intermediate*2
+        hidden_size = w13_weight.shape[2] * 2      # FP4-packed
+        intermediate_size = w2_weight.shape[2] * 2 # FP4-packed
+        block_n, block_k = 1, 32                   # MXFP4 SF block
+
+        def _pack(ws_e8m0: torch.Tensor, mn: int, k: int) -> torch.Tensor:
+            ws_fp32 = _upcast_e8m0_to_fp32(ws_e8m0)
+            packed = transform_sf_into_required_layout(
+                sf=ws_fp32,
+                mn=mn,
+                k=k,
+                recipe=(1, block_n, block_k),
+                num_groups=num_experts,
+                is_sfa=False,
+            )
+            del ws_fp32
+            return packed
+
+        return (
+            w13_weight.data,
+            w2_weight.data,
+            _pack(w13_weight_scale.data, intermediate_size_2, hidden_size),
+            _pack(w2_weight_scale.data, hidden_size, intermediate_size),
             w13_bias,
             w2_bias,
         )
@@ -1292,87 +1396,6 @@ def convert_weight_to_mxfp4_moe_kernel_format(
     hidden_size = w13_weight.shape[2] * 2
 
     sf_block_size = 32  # mxfp4 block size
-
-    if mxfp4_backend == Mxfp4MoeBackend.FLASHINFER_B12X_MXFP4_BF16:
-        w13_weight = w13_weight.data
-        w2_weight = w2_weight.data
-        w13_weight_scale = w13_weight_scale.data
-        w2_weight_scale = w2_weight_scale.data
-
-        # FlashInfer W4A16 prepare expects [up, gate] source order and swaps it
-        # to the gate-first layout used by the SiLU kernel. vLLM stores [gate,
-        # up], so present the expected source order here.
-        w1_weight = w13_weight[:, :intermediate_size, :]
-        w3_weight = w13_weight[:, intermediate_size:, :]
-        w13_weight = torch.cat([w3_weight, w1_weight], dim=1).contiguous()
-
-        w1_scale = w13_weight_scale[:, :intermediate_size, :]
-        w3_scale = w13_weight_scale[:, intermediate_size:, :]
-        w13_weight_scale = torch.cat([w3_scale, w1_scale], dim=1).contiguous()
-
-        if w13_bias is not None:
-            b1 = w13_bias[:, :intermediate_size]
-            b3 = w13_bias[:, intermediate_size:]
-            w13_bias = torch.cat([b3, b1], dim=1).contiguous()
-
-        return (
-            w13_weight,
-            w2_weight.contiguous(),
-            _mxfp4_scales_to_flashinfer_w4a16(
-                w13_weight_scale,
-                rows=2 * intermediate_size,
-                cols=hidden_size,
-            ),
-            _mxfp4_scales_to_flashinfer_w4a16(
-                w2_weight_scale,
-                rows=hidden_size,
-                cols=intermediate_size,
-            ),
-            w13_bias,
-            w2_bias,
-        )
-
-    if mxfp4_backend == Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8:
-        from flashinfer import block_scale_interleave
-
-        w13_weight = w13_weight.data
-        w2_weight = w2_weight.data
-        w13_weight_scale = w13_weight_scale.data
-        w2_weight_scale = w2_weight_scale.data
-
-        # FlashInfer CUTLASS follows the same SwiGLU source convention as the
-        # B12x path: present [up, gate] while vLLM stores [gate, up].
-        w1_weight = w13_weight[:, :intermediate_size, :]
-        w3_weight = w13_weight[:, intermediate_size:, :]
-        w13_weight = torch.cat([w3_weight, w1_weight], dim=1).contiguous()
-
-        w1_scale = w13_weight_scale[:, :intermediate_size, :]
-        w3_scale = w13_weight_scale[:, intermediate_size:, :]
-        w13_weight_scale = torch.cat([w3_scale, w1_scale], dim=1).contiguous()
-
-        if w13_bias is not None:
-            b1 = w13_bias[:, :intermediate_size]
-            b3 = w13_bias[:, intermediate_size:]
-            w13_bias = torch.cat([b3, b1], dim=1).contiguous()
-
-        w13_scale_shape = w13_weight_scale.shape
-        w13_weight_scale = block_scale_interleave(
-            w13_weight_scale.view(torch.uint8)
-        ).reshape(w13_scale_shape)
-
-        w2_scale_shape = w2_weight_scale.shape
-        w2_weight_scale = block_scale_interleave(
-            w2_weight_scale.view(torch.uint8)
-        ).reshape(w2_scale_shape)
-
-        return (
-            w13_weight,
-            w2_weight.contiguous(),
-            w13_weight_scale,
-            w2_weight_scale,
-            w13_bias,
-            w2_bias,
-        )
 
     if mxfp4_backend in TRTLLM_BACKENDS:
         assert _cache_permute_indices is not None
@@ -1600,10 +1623,20 @@ def convert_weight_to_mxfp4_moe_kernel_format(
             w13_bias,
             w2_bias,
         )
+    elif mxfp4_backend == Mxfp4MoeBackend.XPU:
+        # No additional transformation needed for XPU backend
+        return (
+            w13_weight,
+            w2_weight,
+            w13_weight_scale,
+            w2_weight_scale,
+            w13_bias,
+            w2_bias,
+        )
     else:
         raise ValueError(
             f"Unsupported mxfp4_backend for Mxfp4MoEMethod: {mxfp4_backend}. "
-            f"Expected TRTLLM, CUTLASS, Triton, or AITER backend."
+            f"Expected TRTLLM, Triton, AITER, or XPU backend."
         )
 
 
@@ -1676,15 +1709,27 @@ def make_mxfp4_moe_quant_config(
             block_shape=None,
             gemm1_clamp_limit=swiglu_limit,
         )
+    elif mxfp4_backend == Mxfp4MoeBackend.AITER_MXFP4_MXFP4:
+        return ocp_mx_moe_quant_config(
+            quant_dtype="mxfp4",
+            w1_bias=w1_bias,
+            w2_bias=w2_bias,
+            w1_scale=w1_scale,
+            w2_scale=w2_scale,
+            gemm1_alpha=gemm1_alpha,
+            gemm1_beta=gemm1_beta,
+            gemm1_clamp_limit=swiglu_limit,
+        )
     elif mxfp4_backend in (
+        Mxfp4MoeBackend.B12X,
         Mxfp4MoeBackend.MARLIN,
         Mxfp4MoeBackend.BATCHED_MARLIN,
         Mxfp4MoeBackend.TRITON,
         Mxfp4MoeBackend.TRITON_UNFUSED,
         Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_BF16,
         Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_BF16,
-        Mxfp4MoeBackend.FLASHINFER_B12X_MXFP4_BF16,
         Mxfp4MoeBackend.AITER_MXFP4_BF16,
+        Mxfp4MoeBackend.CPU,
     ):
         return mxfp4_w4a16_moe_quant_config(
             w1_bias=w1_bias,
@@ -1702,7 +1747,12 @@ def make_mxfp4_moe_quant_config(
         )
 
         assert isinstance(layer, FusedMoE)
-        return get_humming_moe_quant_config(layer)
+        return get_humming_moe_quant_config(
+            layer,
+            gemm1_alpha=gemm1_alpha,
+            gemm1_beta=gemm1_beta,
+            gemm1_clamp_limit=swiglu_limit,
+        )
     else:
         return ocp_mx_moe_quant_config(
             quant_dtype="mxfp4",
@@ -1761,17 +1811,11 @@ def make_mxfp4_moe_kernel(
             **extra_kwargs,
         )
 
-    if mxfp4_backend == Mxfp4MoeBackend.FLASHINFER_B12X_MXFP4_BF16:
-        assert layer is not None
-        experts.process_weights_after_loading(layer)
-
     kernel = mk.FusedMoEKernel(
         prepare_finalize,
         experts,
         inplace=(
-            not moe_config.disable_inplace
-            and mxfp4_backend not in TRTLLM_BACKENDS
-            and mxfp4_backend != Mxfp4MoeBackend.FLASHINFER_B12X_MXFP4_BF16
+            not moe_config.disable_inplace and mxfp4_backend not in TRTLLM_BACKENDS
         ),
     )
 

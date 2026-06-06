@@ -3,20 +3,22 @@
 """Custom Sparse Attention Indexer layers."""
 
 import os
+from importlib import import_module
+from typing import Any
 
 import torch
 
 import vllm.envs as envs
+from vllm import _custom_ops as ops
 from vllm._aiter_ops import rocm_aiter_ops
+from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import CustomOp
 from vllm.platforms import current_platform
 from vllm.utils.deep_gemm import (
     fp8_fp4_mqa_logits,
-    fp8_fp4_mqa_topk_indices,
     fp8_fp4_paged_mqa_logits,
-    fp8_fp4_paged_mqa_topk_indices,
     has_deep_gemm,
 )
 from vllm.utils.torch_utils import (
@@ -27,91 +29,45 @@ from vllm.utils.torch_utils import (
 )
 from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV32IndexerMetadata,
-    sparse_indexer_max_logits_bytes,
 )
 from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
 from vllm.v1.worker.workspace import current_workspace_manager
 
-if current_platform.is_cuda_alike():
-    from vllm import _custom_ops as ops
-elif current_platform.is_xpu():
-    from vllm._xpu_ops import xpu_ops
-
 logger = init_logger(__name__)
 
 RADIX_TOPK_WORKSPACE_SIZE = 1024 * 1024
-SM120_SHORT_ROW_TOPK_ALWAYS_WIDTH = 4096
-SM120_SHORT_ROW_TOPK_MAX_WIDTH = 12288
+_B12X_COMPRESSED_INDEX_PAGE_SIZE = 64
+_B12X_COMPRESSED_INDEX_HEAD_DIM = 128
+_B12X_COMPRESSED_INDEX_SCALE_BYTES = 4
+_B12X_COMPRESSED_INDEX_PAGE_WIDTH = _B12X_COMPRESSED_INDEX_PAGE_SIZE * (
+    _B12X_COMPRESSED_INDEX_HEAD_DIM + _B12X_COMPRESSED_INDEX_SCALE_BYTES
+)
+_B12X_EXTEND_TOPK_SUPERTILE_K = int(
+    os.getenv("VLLM_B12X_NSA_EXTEND_TOPK_SUPERTILE_K", "32768")
+)
 
 # MXFP4 layout: 2 values packed per byte, ue8m0 (1-byte) scale per block of 32.
 MXFP4_BLOCK_SIZE = 32
 
 
-def _trace_sparse_indexer_enabled() -> bool:
-    return os.getenv("VLLM_SPARSE_INDEXER_TRACE", "0").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
-    )
+def _b12x_sparse_indexer_requested(enabled: bool | None = None) -> bool:
+    return bool(envs.VLLM_USE_B12X_SPARSE_INDEXER if enabled is None else enabled)
 
 
-def _trace_sparse_indexer(stage: str, sync: bool = False, **fields) -> None:
-    if not _trace_sparse_indexer_enabled():
-        return
-    if (
-        sync
-        and current_platform.is_cuda()
-        and not torch.cuda.is_current_stream_capturing()
-    ):
-        torch.cuda.synchronize()
-    payload = " ".join(f"{key}={value}" for key, value in fields.items())
-    logger.warning("sparse_indexer_trace stage=%s %s", stage, payload)
+def _ensure_b12x_sparse_indexer_supported() -> None:
+    if not current_platform.is_cuda():
+        raise RuntimeError("VLLM_USE_B12X_SPARSE_INDEXER requires CUDA.")
+    if not current_platform.is_device_capability_family(120):
+        raise RuntimeError(
+            "VLLM_USE_B12X_SPARSE_INDEXER currently requires an SM120 GPU."
+        )
 
 
-def _should_use_sm120_short_row_topk_decode(
-    topk_tokens: int,
-    logits_width: int,
-    is_cuda_sm120: bool,
-) -> bool:
-    if not is_cuda_sm120 or topk_tokens != 512:
+def _use_b12x_sparse_indexer(enabled: bool | None = None) -> bool:
+    if not _b12x_sparse_indexer_requested(enabled):
         return False
-    if logits_width <= SM120_SHORT_ROW_TOPK_ALWAYS_WIDTH:
-        return True
-    return logits_width < SM120_SHORT_ROW_TOPK_MAX_WIDTH
-
-
-def _use_sm120_short_row_topk_decode(
-    logits: torch.Tensor,
-    topk_tokens: int,
-) -> bool:
-    return _should_use_sm120_short_row_topk_decode(
-        topk_tokens,
-        logits.shape[1],
-        current_platform.is_cuda()
-        and current_platform.is_device_capability_family(120),
-    )
-
-
-def _decode_logits_width(max_model_len: int, max_seq_len: int) -> int:
-    if max_model_len <= 0:
-        return 0
-    if max_seq_len <= 0:
-        return max_model_len
-    return min(max_model_len, max_seq_len)
-
-
-def _decode_topk_logits_width(
-    max_model_len: int, max_seq_len: int, topk_tokens: int
-) -> int:
-    logits_width = _decode_logits_width(max_model_len, max_seq_len)
-    return min(max_model_len, max(logits_width, topk_tokens))
-
-
-def _sparse_indexer_requires_deep_gemm() -> bool:
-    return current_platform.is_cuda() and not (
-        current_platform.is_device_capability_family(120)
-    )
+    _ensure_b12x_sparse_indexer_supported()
+    return True
 
 
 def _gather_workspace_shapes(
@@ -155,6 +111,114 @@ def kv_cache_as_quant_view(
     return kv_cache.unsqueeze(-2)
 
 
+def _normalize_prefill_topk_to_req_relative(
+    chunk: object, topk_indices: torch.Tensor
+) -> None:
+    """Convert packed prefill offsets to per-request token offsets."""
+    cu_seq_lens = getattr(chunk, "cu_seq_lens", None)
+    token_to_seq = getattr(chunk, "token_to_seq", None)
+    if cu_seq_lens is None or token_to_seq is None or cu_seq_lens.numel() <= 2:
+        return
+
+    valid = topk_indices >= 0
+    safe_indices = topk_indices.clamp(min=0, max=int(token_to_seq.numel()) - 1)
+    seq_ids = token_to_seq[safe_indices]
+    seq_starts = cu_seq_lens[seq_ids]
+    normalized = topk_indices - seq_starts
+    topk_indices.copy_(torch.where(valid, normalized, topk_indices))
+
+
+def _flatten_b12x_compressed_index_cache(kv_cache: torch.Tensor) -> torch.Tensor:
+    expected_shape_tail = (
+        _B12X_COMPRESSED_INDEX_PAGE_SIZE,
+        _B12X_COMPRESSED_INDEX_HEAD_DIM + _B12X_COMPRESSED_INDEX_SCALE_BYTES,
+    )
+
+    if kv_cache.ndim != 3 or kv_cache.dtype != torch.uint8:
+        raise RuntimeError(
+            "b12x C4 compressed indexer cache must be rank-3 uint8 with "
+            f"shape [num_blocks, {expected_shape_tail[0]}, "
+            f"{expected_shape_tail[1]}], got shape={tuple(kv_cache.shape)} "
+            f"dtype={kv_cache.dtype}."
+        )
+    if tuple(kv_cache.shape[1:]) != expected_shape_tail:
+        raise RuntimeError(
+            "b12x C4 compressed indexer cache has an unsupported shape, "
+            f"got {tuple(kv_cache.shape)}; expected tail {expected_shape_tail}."
+        )
+    if kv_cache.stride(1) != expected_shape_tail[1] or kv_cache.stride(2) != 1:
+        raise RuntimeError(
+            "b12x C4 compressed indexer cache has an unsupported layout, "
+            f"shape={tuple(kv_cache.shape)} stride={tuple(kv_cache.stride())}; "
+            f"expected inner strides ({expected_shape_tail[1]}, 1)."
+        )
+
+    return kv_cache.as_strided(
+        (int(kv_cache.shape[0]), _B12X_COMPRESSED_INDEX_PAGE_WIDTH),
+        (int(kv_cache.stride(0)), 1),
+    )
+
+
+def _run_b12x_compressed_decode_topk(
+    *,
+    q_fp8: torch.Tensor,
+    weights: torch.Tensor,
+    kv_cache: torch.Tensor,
+    seq_lens: torch.Tensor,
+    block_table: torch.Tensor,
+    schedule_metadata: torch.Tensor | None,
+    topk_indices: torch.Tensor,
+    topk_tokens: int,
+) -> torch.Tensor:
+    from b12x.attention.indexer.tiled_topk import run_row_topk
+    from b12x.integration.compressed_indexer import (
+        COMPRESSED_INDEX_PAGE_SIZE,
+        compressed_index_decode_logits_fp8,
+        prepare_compressed_indexer_metadata,
+    )
+
+    if int(COMPRESSED_INDEX_PAGE_SIZE) != _B12X_COMPRESSED_INDEX_PAGE_SIZE:
+        raise RuntimeError(
+            "b12x compressed indexer page-size contract changed, got "
+            f"{COMPRESSED_INDEX_PAGE_SIZE}; expected "
+            f"{_B12X_COMPRESSED_INDEX_PAGE_SIZE}."
+        )
+
+    index_k_cache = _flatten_b12x_compressed_index_cache(kv_cache)
+    expected_num_q_heads = int(q_fp8.shape[1])
+    metadata = prepare_compressed_indexer_metadata(
+        real_page_table=block_table,
+        cache_seqlens_int32=seq_lens,
+        page_size=COMPRESSED_INDEX_PAGE_SIZE,
+        expected_num_q_heads=expected_num_q_heads,
+        schedule_metadata=schedule_metadata,
+        validate_raw_lengths=False,
+    )
+    logits = compressed_index_decode_logits_fp8(
+        q_fp8=q_fp8,
+        weights=weights,
+        index_k_cache=index_k_cache,
+        metadata=metadata,
+        page_size=COMPRESSED_INDEX_PAGE_SIZE,
+        expected_num_q_heads=expected_num_q_heads,
+        preinitialize_invalid_logits=False,
+    )
+    topk_values = torch.empty(
+        (int(q_fp8.shape[0]), int(topk_tokens)),
+        dtype=torch.float32,
+        device=q_fp8.device,
+    )
+    _, result = run_row_topk(
+        row_logits=logits,
+        lengths=metadata.cache_seqlens_int32,
+        topk=topk_tokens,
+        output_values=topk_values,
+        output_indices=topk_indices,
+    )
+    return result
+
+
+@eager_break_during_capture
 def sparse_attn_indexer(
     hidden_states: torch.Tensor,
     k_cache_prefix: LayerNameType,
@@ -172,6 +236,7 @@ def sparse_attn_indexer(
     topk_indices_buffer: torch.Tensor,
     skip_k_cache_insert: bool,
     use_fp4_cache: bool = False,
+    use_b12x_sparse_indexer: bool = False,
 ) -> torch.Tensor:
     # careful! this will be None in dummy run
     attn_metadata = get_forward_context().attn_metadata
@@ -180,19 +245,35 @@ def sparse_attn_indexer(
 
     # assert isinstance(attn_metadata, dict)
     if not isinstance(attn_metadata, dict):
-        # Reserve workspace for indexer during profiling run
         values_spec, scales_spec = _gather_workspace_shapes(
             total_seq_lens, head_dim, fp8_dtype, use_fp4_cache
         )
-        current_workspace_manager().get_simultaneous(
-            values_spec,
-            scales_spec,
-            ((RADIX_TOPK_WORKSPACE_SIZE,), torch.uint8),
-        )
+        if _b12x_sparse_indexer_requested(use_b12x_sparse_indexer):
+            _ensure_b12x_sparse_indexer_supported()
+            _ = torch.empty(
+                values_spec[0],
+                dtype=values_spec[1],
+                device=hidden_states.device,
+            )
+            _ = torch.empty(
+                scales_spec[0],
+                dtype=scales_spec[1],
+                device=hidden_states.device,
+            )
+            _ = torch.empty(
+                (RADIX_TOPK_WORKSPACE_SIZE,),
+                dtype=torch.uint8,
+                device=hidden_states.device,
+            )
+        else:
+            # Reserve workspace for indexer during profiling run.
+            current_workspace_manager().get_simultaneous(
+                values_spec, scales_spec, ((RADIX_TOPK_WORKSPACE_SIZE,), torch.uint8)
+            )
 
         # Dummy allocation to simulate for peak logits tensor memory during inference.
         # FP8 elements so elements == bytes
-        max_logits_elems = sparse_indexer_max_logits_bytes()
+        max_logits_elems = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024
         _ = torch.empty(
             max_logits_elems, dtype=torch.uint8, device=hidden_states.device
         )
@@ -214,6 +295,7 @@ def sparse_attn_indexer(
             topk_indices_buffer,
             skip_k_cache_insert,
             use_fp4_cache,
+            use_b12x_sparse_indexer,
         )
     attn_metadata_narrowed = attn_metadata[k_cache_prefix]
     assert isinstance(attn_metadata_narrowed, DeepseekV32IndexerMetadata)
@@ -221,17 +303,6 @@ def sparse_attn_indexer(
     has_decode = attn_metadata_narrowed.num_decodes > 0
     has_prefill = attn_metadata_narrowed.num_prefills > 0
     num_decode_tokens = attn_metadata_narrowed.num_decode_tokens
-    _trace_sparse_indexer(
-        "enter",
-        prefix=k_cache_prefix,
-        tokens=hidden_states.shape[0],
-        has_prefill=has_prefill,
-        has_decode=has_decode,
-        prefill_tokens=attn_metadata_narrowed.num_prefill_tokens,
-        decode_tokens=num_decode_tokens,
-        max_seq_len=attn_metadata_narrowed.max_seq_len,
-        use_fp4_cache=use_fp4_cache,
-    )
 
     # q_scale is required iff the FP4 cache path is enabled; the FP8 path
     # folds the Q scale into `weights` inside fused_indexer_q_rope_quant.
@@ -251,11 +322,6 @@ def sparse_attn_indexer(
         # scale_fmt can be None, but the function expects str
         assert scale_fmt is not None
         assert not use_fp4_cache, "Unfused FP4 Insert is not supported yet"
-        _trace_sparse_indexer(
-            "k_cache_insert_begin",
-            prefix=k_cache_prefix,
-            num_tokens=num_tokens,
-        )
         ops.indexer_k_quant_and_cache(
             k,
             kv_cache,
@@ -263,50 +329,81 @@ def sparse_attn_indexer(
             quant_block_size,
             scale_fmt,
         )
-        _trace_sparse_indexer(
-            "k_cache_insert_end",
-            sync=True,
-            prefix=k_cache_prefix,
-            num_tokens=num_tokens,
-        )
 
     topk_indices_buffer[: hidden_states.shape[0]] = -1
     if has_prefill:
         prefill_metadata = attn_metadata_narrowed.prefill
         assert prefill_metadata is not None
 
-        # Get the full shared workspace buffers once (will allocate on first use).
         # Layout switches between FP8 (head_dim bytes + 4-byte fp32 scale) and
         # MXFP4 (head_dim/2 bytes packed + head_dim/MXFP4_BLOCK_SIZE ue8m0
         # scales) based on use_fp4_cache.
-        workspace_manager = current_workspace_manager()
-        values_spec, scales_spec = _gather_workspace_shapes(
-            total_seq_lens, head_dim, fp8_dtype, use_fp4_cache
-        )
-        k_quant_full, k_scale_full = workspace_manager.get_simultaneous(
-            values_spec,
-            scales_spec,
-        )
-        for chunk_idx, chunk in enumerate(prefill_metadata.chunks):
-            k_quant = k_quant_full[: chunk.total_seq_lens]
-            k_scale = k_scale_full[: chunk.total_seq_lens]
+        use_b12x_indexer = _use_b12x_sparse_indexer(use_b12x_sparse_indexer)
+        if use_b12x_indexer and use_fp4_cache:
+            raise RuntimeError(
+                "b12x sparse indexer currently requires the FP8 indexer cache; "
+                "disable use_fp4_indexer_cache or disable b12x sparse indexer."
+            )
+        b12x_indexer: Any = None
+        if use_b12x_indexer:
+            b12x_indexer = import_module("b12x.integration.indexer")
+        else:
+            workspace_manager = current_workspace_manager()
+            values_spec, scales_spec = _gather_workspace_shapes(
+                total_seq_lens, head_dim, fp8_dtype, use_fp4_cache
+            )
+            k_quant_full, k_scale_full = workspace_manager.get_simultaneous(
+                values_spec,
+                scales_spec,
+            )
+        for chunk in prefill_metadata.chunks:
+            q_slice = q_quant[chunk.token_start : chunk.token_end]
+            q_scale_slice = (
+                q_scale[chunk.token_start : chunk.token_end]
+                if q_scale is not None
+                else None
+            )
+            weights_slice = weights[chunk.token_start : chunk.token_end]
+            topk_indices = topk_indices_buffer[
+                chunk.token_start : chunk.token_end, :topk_tokens
+            ]
+            if chunk.total_seq_lens <= 0:
+                topk_indices.fill_(-1)
+                continue
+
+            if use_b12x_indexer:
+                row_has_no_kv = chunk.cu_seqlen_ke <= chunk.cu_seqlen_ks
+                b12x_cu_seqlen_ks = torch.where(
+                    row_has_no_kv,
+                    torch.zeros_like(chunk.cu_seqlen_ks),
+                    chunk.cu_seqlen_ks,
+                )
+                b12x_cu_seqlen_ke = torch.where(
+                    row_has_no_kv,
+                    torch.ones_like(chunk.cu_seqlen_ke),
+                    chunk.cu_seqlen_ke,
+                )
+                values_spec, scales_spec = _gather_workspace_shapes(
+                    chunk.total_seq_lens,
+                    head_dim,
+                    fp8_dtype,
+                    use_fp4_cache=False,
+                )
+                k_quant = torch.empty(
+                    values_spec[0],
+                    dtype=values_spec[1],
+                    device=hidden_states.device,
+                )
+                k_scale = torch.empty(
+                    scales_spec[0],
+                    dtype=scales_spec[1],
+                    device=hidden_states.device,
+                )
+            else:
+                k_quant = k_quant_full[: chunk.total_seq_lens]
+                k_scale = k_scale_full[: chunk.total_seq_lens]
 
             if not chunk.skip_kv_gather:
-                _trace_sparse_indexer(
-                    "prefill_gather_presync",
-                    prefix=k_cache_prefix,
-                    chunk=chunk_idx,
-                    total_seq_lens=chunk.total_seq_lens,
-                    num_reqs=chunk.num_reqs,
-                )
-                _trace_sparse_indexer(
-                    "prefill_gather_begin",
-                    sync=True,
-                    prefix=k_cache_prefix,
-                    chunk=chunk_idx,
-                    total_seq_lens=chunk.total_seq_lens,
-                    num_reqs=chunk.num_reqs,
-                )
                 ops.cp_gather_indexer_k_quant_cache(
                     kv_cache,
                     k_quant,
@@ -314,20 +411,32 @@ def sparse_attn_indexer(
                     chunk.block_table,
                     chunk.cu_seq_lens,
                 )
-                _trace_sparse_indexer(
-                    "prefill_gather_end",
-                    sync=True,
-                    prefix=k_cache_prefix,
-                    chunk=chunk_idx,
-                    total_seq_lens=chunk.total_seq_lens,
-                )
 
-            q_slice = q_quant[chunk.token_start : chunk.token_end]
-            q_scale_slice = (
-                q_scale[chunk.token_start : chunk.token_end]
-                if q_scale is not None
-                else None
-            )
+            if use_b12x_indexer:
+                assert b12x_indexer is not None
+                k_scale_f32 = k_scale.view(torch.float32).flatten()
+                k_fp8_b12x = (
+                    k_quant.view(torch.float8_e4m3fn)
+                    if k_quant.dtype == torch.uint8
+                    else k_quant
+                )
+                topk_indices.copy_(
+                    b12x_indexer.extend_tiled_topk(
+                        q_fp8=q_slice,
+                        weights=weights_slice,
+                        kv_fp8=(k_fp8_b12x, k_scale_f32),
+                        metadata=b12x_indexer.IndexerExtendMetadata(
+                            k_start=b12x_cu_seqlen_ks,
+                            k_end=b12x_cu_seqlen_ke,
+                        ),
+                        topk=topk_tokens,
+                        supertile_k=_B12X_EXTEND_TOPK_SUPERTILE_K,
+                    )
+                )
+                topk_indices.masked_fill_(row_has_no_kv[:, None], -1)
+                _normalize_prefill_topk_to_req_relative(chunk, topk_indices)
+                continue
+
             # DeepGEMM scalar-type tags (zero-copy): MXFP4 values → int8
             # (kPackedFP4), scales → int32 squeezed to 1-D kv_sf / 2-D q_sf.
             if use_fp4_cache:
@@ -338,129 +447,92 @@ def sparse_attn_indexer(
                 q_slice_cast = q_slice
                 k_quant_cast = k_quant
                 k_scale_cast = k_scale.view(torch.float32).squeeze(-1)
-            topk_indices = topk_indices_buffer[
-                chunk.token_start : chunk.token_end, :topk_tokens
-            ]
-            # Small prefill chunks can have fewer compressed candidates than
-            # the configured sparse top-k width. The buffer is prefilled with
-            # -1, so clamp the work width and leave non-existent candidates
-            # invalid instead of asking row-topk kernels for impossible lanes.
-            effective_topk_tokens = min(topk_tokens, chunk.max_seq_len)
-            if effective_topk_tokens <= 0:
-                continue
-            topk_indices = topk_indices[:, :effective_topk_tokens]
-            _trace_sparse_indexer(
-                "prefill_fused_topk_begin",
-                prefix=k_cache_prefix,
-                chunk=chunk_idx,
-                q_rows=q_slice.shape[0],
-                kv_tokens=k_quant.shape[0],
-                configured_topk=topk_tokens,
-                effective_topk=effective_topk_tokens,
-                max_seq_len=chunk.max_seq_len,
-                total_seq_lens=chunk.total_seq_lens,
-            )
-            if fp8_fp4_mqa_topk_indices(
-                (q_slice_cast, q_scale_slice),
-                (k_quant_cast, k_scale_cast),
-                weights[chunk.token_start : chunk.token_end],
+            if current_platform.is_xpu():
+                if q_scale_slice is not None:
+                    raise RuntimeError("XPU fp8_mqa_logits does not support FP4 Q")
+                logits = torch.ops.vllm.xpu_fp8_mqa_logits(
+                    q_slice_cast,
+                    k_quant_cast,
+                    k_scale_cast,
+                    weights_slice,
+                    chunk.cu_seqlen_ks,
+                    chunk.cu_seqlen_ke,
+                )
+            else:
+                logits = fp8_fp4_mqa_logits(
+                    (q_slice_cast, q_scale_slice),
+                    (k_quant_cast, k_scale_cast),
+                    weights_slice,
+                    chunk.cu_seqlen_ks,
+                    chunk.cu_seqlen_ke,
+                    clean_logits=False,
+                )
+            num_rows = logits.shape[0]
+
+            ops.top_k_per_row_prefill(
+                logits,
                 chunk.cu_seqlen_ks,
                 chunk.cu_seqlen_ke,
                 topk_indices,
-            ):
-                _trace_sparse_indexer(
-                    "prefill_fused_topk_end",
-                    sync=True,
-                    prefix=k_cache_prefix,
-                    chunk=chunk_idx,
-                    used=True,
-                )
-                continue
-            _trace_sparse_indexer(
-                "prefill_fused_topk_end",
-                sync=True,
-                prefix=k_cache_prefix,
-                chunk=chunk_idx,
-                used=False,
+                num_rows,
+                logits.stride(0),
+                logits.stride(1),
+                topk_tokens,
             )
-
-            _trace_sparse_indexer(
-                "prefill_logits_begin",
-                prefix=k_cache_prefix,
-                chunk=chunk_idx,
-                q_rows=q_slice.shape[0],
-                kv_tokens=k_quant.shape[0],
-            )
-            logits = fp8_fp4_mqa_logits(
-                (q_slice_cast, q_scale_slice),
-                (k_quant_cast, k_scale_cast),
-                weights[chunk.token_start : chunk.token_end],
-                chunk.cu_seqlen_ks,
-                chunk.cu_seqlen_ke,
-                clean_logits=False,
-            )
-            _trace_sparse_indexer(
-                "prefill_logits_end",
-                sync=True,
-                prefix=k_cache_prefix,
-                chunk=chunk_idx,
-                logits_shape=tuple(logits.shape),
-            )
-            num_rows = logits.shape[0]
-
-            if current_platform.is_xpu():
-                _trace_sparse_indexer(
-                    "prefill_row_topk_xpu_begin",
-                    prefix=k_cache_prefix,
-                    chunk=chunk_idx,
-                    num_rows=num_rows,
-                    topk=effective_topk_tokens,
-                )
-                xpu_ops.top_k_per_row_prefill(  # type: ignore[attr-defined]
-                    logits,
-                    chunk.cu_seqlen_ks,
-                    chunk.cu_seqlen_ke,
-                    topk_indices,
-                    num_rows,
-                    logits.stride(0),
-                    logits.stride(1),
-                    effective_topk_tokens,
-                )
-                _trace_sparse_indexer(
-                    "prefill_row_topk_xpu_end",
-                    sync=True,
-                    prefix=k_cache_prefix,
-                    chunk=chunk_idx,
-                )
-            else:
-                _trace_sparse_indexer(
-                    "prefill_row_topk_cuda_begin",
-                    prefix=k_cache_prefix,
-                    chunk=chunk_idx,
-                    num_rows=num_rows,
-                    topk=effective_topk_tokens,
-                )
-                torch.ops._C.top_k_per_row_prefill(
-                    logits,
-                    chunk.cu_seqlen_ks,
-                    chunk.cu_seqlen_ke,
-                    topk_indices,
-                    num_rows,
-                    logits.stride(0),
-                    logits.stride(1),
-                    effective_topk_tokens,
-                )
-                _trace_sparse_indexer(
-                    "prefill_row_topk_cuda_end",
-                    sync=True,
-                    prefix=k_cache_prefix,
-                    chunk=chunk_idx,
-                )
 
     if has_decode:
         decode_metadata = attn_metadata_narrowed.decode
         assert decode_metadata is not None
-        index_k_cache_pages = kv_cache
+        use_b12x_indexer = _use_b12x_sparse_indexer(use_b12x_sparse_indexer)
+        if use_b12x_indexer and use_fp4_cache:
+            raise RuntimeError(
+                "b12x sparse indexer currently requires the FP8 indexer cache; "
+                "disable use_fp4_indexer_cache or disable b12x sparse indexer."
+            )
+
+        b12x_seq_lens = decode_metadata.seq_lens
+        b12x_block_table = decode_metadata.block_table
+        if b12x_seq_lens.dim() == 2:
+            b12x_batch_size, b12x_next_n = b12x_seq_lens.shape
+            if num_decode_tokens == b12x_batch_size * b12x_next_n:
+                b12x_seq_lens = b12x_seq_lens.reshape(-1).contiguous()
+                b12x_block_table = b12x_block_table.repeat_interleave(
+                    b12x_next_n, dim=0
+                ).contiguous()
+        b12x_decode_supported = (
+            use_b12x_indexer
+            and not decode_metadata.requires_padding
+            and b12x_seq_lens.dim() == 1
+        )
+        if use_b12x_indexer and (
+            decode_metadata.requires_padding or b12x_seq_lens.dim() != 1
+        ):
+            raise RuntimeError(
+                "b12x sparse indexer decode requires an unpadded rank-1 "
+                "seq_lens contract after native-spec normalization; refusing "
+                "to fall back to DeepGEMM. "
+                f"requires_padding={decode_metadata.requires_padding}, "
+                f"seq_lens_shape={tuple(decode_metadata.seq_lens.shape)}, "
+                f"normalized_seq_lens_shape={tuple(b12x_seq_lens.shape)}, "
+                f"num_decode_tokens={num_decode_tokens}."
+            )
+
+        if b12x_decode_supported:
+            seq_lens = b12x_seq_lens[:num_decode_tokens].contiguous()
+            block_table = b12x_block_table[:num_decode_tokens].contiguous()
+            topk_indices = topk_indices_buffer[:num_decode_tokens, :topk_tokens]
+            _run_b12x_compressed_decode_topk(
+                q_fp8=q_quant[:num_decode_tokens].contiguous(),
+                weights=weights[:num_decode_tokens].contiguous(),
+                kv_cache=kv_cache,
+                seq_lens=seq_lens,
+                block_table=block_table,
+                schedule_metadata=decode_metadata.schedule_metadata,
+                topk_indices=topk_indices,
+                topk_tokens=topk_tokens,
+            )
+            return topk_indices_buffer
+
         kv_cache = kv_cache_as_quant_view(kv_cache, head_dim, use_fp4_cache)
         decode_lens = decode_metadata.decode_lens
         if decode_metadata.requires_padding:
@@ -499,18 +571,7 @@ def sparse_attn_indexer(
         batch_size = padded_q_quant_decode_tokens.shape[0]
         next_n = padded_q_quant_decode_tokens.shape[1]
         num_padded_tokens = batch_size * next_n
-        # ``.contiguous()`` was originally required because the
-        # ``DeepseekV32IndexerMetadataBuilder`` allocated
-        # ``decode_seq_lens_buffer`` as a 2D ``(max_num_seqs, next_n)``
-        # tensor, and a ``[:num_decodes, :max_decode_len]`` slice was
-        # non-contiguous when ``max_decode_len < next_n`` under V2 model
-        # runner cudagraph capture. Reported by aabbccddwasd in PR #41834
-        # comment 4450901180. Upstream PR #42135 (ee58665aa) since
-        # unified the buffer to 1D ``(max_num_batched_tokens,)``, so the
-        # slice is now always contiguous and this call is a no-op pointer
-        # return. Kept as a defensive belt against future regressions in
-        # the metadata builder's buffer shape.
-        seq_lens = decode_metadata.seq_lens[:batch_size].contiguous()
+        seq_lens = decode_metadata.seq_lens[:batch_size]
         # seq_lens is always 2D: (B, next_n) for native spec decode, (B, 1)
         # otherwise. deep_gemm fp8_fp4_paged_mqa_logits requires 2D context_lens;
         # the downstream topk kernels accept both 1D and 2D.
@@ -519,43 +580,22 @@ def sparse_attn_indexer(
             if use_fp4_cache
             else padded_q_quant_decode_tokens
         )
-        topk_indices = topk_indices_buffer[:num_padded_tokens, :topk_tokens]
-        logits_width = _decode_topk_logits_width(
-            max_model_len, attn_metadata_narrowed.max_seq_len, topk_tokens
-        )
-        logits_bytes = num_padded_tokens * logits_width * torch.float32.itemsize
-        used_direct_topk = False
-        if (
-            envs.VLLM_USE_B12X_DEEPSEEK_V4
-            and envs.VLLM_USE_B12X_DEEPSEEK_V4_INDEXER is True
-            and not use_fp4_cache
-            and padded_q_scale is None
-        ):
-            from vllm.v1.attention.backends.mla.b12x_integration import (
-                b12x_paged_mqa_topk,
+        if current_platform.is_xpu():
+            if padded_q_scale is not None:
+                raise RuntimeError("XPU fp8_paged_mqa_logits does not support FP4 Q")
+            seq_lens_xpu = (
+                seq_lens[:, -1].contiguous() if seq_lens.ndim == 2 else seq_lens
             )
-
-            used_direct_topk = b12x_paged_mqa_topk(
-                q_fp8=padded_q_quant_decode_tokens,
-                weights=weights[:num_padded_tokens],
-                index_k_cache=index_k_cache_pages,
-                seq_lens=seq_lens,
-                block_table=decode_metadata.block_table,
-                topk_indices=topk_indices,
-                topk=topk_tokens,
-            )
-        if logits_bytes > sparse_indexer_max_logits_bytes():
-            used_direct_topk = used_direct_topk or fp8_fp4_paged_mqa_topk_indices(
-                (padded_q_quant_cast, padded_q_scale),
+            logits = torch.ops.vllm.xpu_fp8_paged_mqa_logits(
+                padded_q_quant_cast,
                 kv_cache,
                 weights[:num_padded_tokens],
-                seq_lens,
+                seq_lens_xpu,
                 decode_metadata.block_table,
-                logits_width,
-                topk_indices,
+                decode_metadata.schedule_metadata,
+                max_model_len,
             )
-
-        if not used_direct_topk:
+        else:
             logits = fp8_fp4_paged_mqa_logits(
                 (padded_q_quant_cast, padded_q_scale),
                 kv_cache,
@@ -563,58 +603,36 @@ def sparse_attn_indexer(
                 seq_lens,
                 decode_metadata.block_table,
                 decode_metadata.schedule_metadata,
-                max_model_len=logits_width,
+                max_model_len=max_model_len,
                 clean_logits=False,
             )
-            num_rows = logits.shape[0]
+        num_rows = logits.shape[0]
+        topk_indices = topk_indices_buffer[:num_padded_tokens, :topk_tokens]
 
-            if _use_sm120_short_row_topk_decode(logits, topk_tokens):
-                torch.ops._C.top_k_per_row_decode(
-                    logits,
-                    next_n,
-                    seq_lens,
-                    topk_indices,
-                    num_rows,
-                    logits.stride(0),
-                    logits.stride(1),
-                    topk_tokens,
-                )
-            elif current_platform.is_cuda() and topk_tokens in (512, 2048):
-                workspace_manager = current_workspace_manager()
-                (topk_workspace,) = workspace_manager.get_simultaneous(
-                    ((RADIX_TOPK_WORKSPACE_SIZE,), torch.uint8),
-                )
-                torch.ops._C.persistent_topk(
-                    logits,
-                    seq_lens,
-                    topk_indices,
-                    topk_workspace,
-                    topk_tokens,
-                    logits_width,
-                )
-            else:
-                if current_platform.is_xpu():
-                    xpu_ops.top_k_per_row_decode(  # type: ignore[attr-defined]
-                        logits,
-                        next_n,
-                        seq_lens,
-                        topk_indices,
-                        num_rows,
-                        logits.stride(0),
-                        logits.stride(1),
-                        topk_tokens,
-                    )
-                else:
-                    torch.ops._C.top_k_per_row_decode(
-                        logits,
-                        next_n,
-                        seq_lens,
-                        topk_indices,
-                        num_rows,
-                        logits.stride(0),
-                        logits.stride(1),
-                        topk_tokens,
-                    )
+        if current_platform.is_cuda() and topk_tokens in (512, 1024, 2048):
+            workspace_manager = current_workspace_manager()
+            (topk_workspace,) = workspace_manager.get_simultaneous(
+                ((RADIX_TOPK_WORKSPACE_SIZE,), torch.uint8),
+            )
+            torch.ops._C.persistent_topk(
+                logits,
+                seq_lens,
+                topk_indices,
+                topk_workspace,
+                topk_tokens,
+                attn_metadata_narrowed.max_seq_len,
+            )
+        else:
+            ops.top_k_per_row_decode(
+                logits,
+                next_n,
+                seq_lens,
+                topk_indices,
+                num_rows,
+                logits.stride(0),
+                logits.stride(1),
+                topk_tokens,
+            )
 
         if decode_metadata.requires_padding:
             # if padded, we need to unpack
@@ -647,6 +665,7 @@ def sparse_attn_indexer_fake(
     topk_indices_buffer: torch.Tensor | None,
     skip_k_cache_insert: bool,
     use_fp4_cache: bool = False,
+    use_b12x_sparse_indexer: bool = False,
 ) -> torch.Tensor:
     return topk_indices_buffer
 
@@ -697,7 +716,15 @@ class SparseAttnIndexer(CustomOp):
         self.topk_indices_buffer = topk_indices_buffer
         self.skip_k_cache_insert = skip_k_cache_insert
         self.use_fp4_cache = use_fp4_cache
-        if _sparse_indexer_requires_deep_gemm() and not has_deep_gemm():
+        self.use_b12x_sparse_indexer = bool(envs.VLLM_USE_B12X_SPARSE_INDEXER)
+        if self.use_b12x_sparse_indexer:
+            _ensure_b12x_sparse_indexer_supported()
+            if self.use_fp4_cache:
+                raise RuntimeError(
+                    "VLLM_USE_B12X_SPARSE_INDEXER requires the FP8/C4 indexer "
+                    "cache; disable use_fp4_indexer_cache."
+                )
+        elif current_platform.is_cuda() and not has_deep_gemm():
             raise RuntimeError(
                 "Sparse Attention Indexer CUDA op requires DeepGEMM to be installed."
             )
@@ -749,7 +776,17 @@ class SparseAttnIndexer(CustomOp):
             self.topk_indices_buffer,
             self.skip_k_cache_insert,
             self.use_fp4_cache,
+            self.use_b12x_sparse_indexer,
         )
+
+    def forward_xpu(
+        self,
+        hidden_states: torch.Tensor,
+        q_fp8: torch.Tensor,
+        k: torch.Tensor,
+        weights: torch.Tensor,
+    ):
+        return self.forward_cuda(hidden_states, q_fp8, k, weights)
 
     def forward_hip(
         self,
@@ -762,27 +799,6 @@ class SparseAttnIndexer(CustomOp):
         assert isinstance(q_quant, torch.Tensor), (
             "AMD sparse_attn_indexer expects a single FP8 q_quant tensor"
         )
-        if self.skip_k_cache_insert or not rocm_aiter_ops.is_enabled():
-            from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
-                rocm_aiter_sparse_attn_indexer_native,
-            )
-
-            return rocm_aiter_sparse_attn_indexer_native(
-                hidden_states,
-                _encode_layer_name(self.k_cache.prefix),
-                self.k_cache.kv_cache,
-                q_quant,
-                k,
-                weights,
-                self.quant_block_size,
-                self.scale_fmt,
-                self.topk_tokens,
-                self.head_dim,
-                self.max_model_len,
-                self.max_total_seq_len,
-                self.topk_indices_buffer,
-                skip_k_cache_insert=self.skip_k_cache_insert,
-            )
         if rocm_aiter_ops.is_enabled():
             return torch.ops.vllm.rocm_aiter_sparse_attn_indexer(
                 hidden_states,
@@ -798,5 +814,9 @@ class SparseAttnIndexer(CustomOp):
                 self.max_model_len,
                 self.max_total_seq_len,
                 self.topk_indices_buffer,
+                skip_k_cache_insert=self.skip_k_cache_insert,
             )
-        raise RuntimeError("Sparse attention indexer ROCm path could not be selected.")
+        raise RuntimeError(
+            "Sparse attention indexer ROCm path is only supported on AITER. "
+            "Please enable aiter with VLLM_ROCM_USE_AITER=1"
+        )

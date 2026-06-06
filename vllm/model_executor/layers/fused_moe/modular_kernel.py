@@ -246,6 +246,13 @@ class FusedMoEPrepareAndFinalize(ABC):
         """
         return False
 
+    def on_commit(self) -> None:
+        """
+        Runs after this prepare/finalize has been committed to the active
+        MoE kernel.
+        """
+        return
+
 
 # TODO: pass FusedMoEParallelConfig in as ctor parameter?
 class FusedMoEPrepareAndFinalizeModular(FusedMoEPrepareAndFinalize):
@@ -1242,28 +1249,7 @@ class FusedMoEKernelModularImpl:
         # to skip the redundant copy in TopKWeightAndReduceNoOP.apply downstream.
         # This eliminates ~94% of __amd_rocclr_copyBuffer events (Copy 2 of the
         # double-copy MoE write-back path).
-        can_alias_noop_output = False
-        try:
-            from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
-                TopKWeightAndReduceNoOP,
-            )
-
-            can_alias_noop_output = isinstance(
-                self.fused_experts.finalize_weight_and_reduce_impl(),
-                TopKWeightAndReduceNoOP,
-            )
-        except Exception:
-            can_alias_noop_output = False
-
-        if can_alias_noop_output and (
-            output_alias is not None
-            and output_alias.shape == fused_out.shape
-            and output_alias.dtype == fused_out.dtype
-            and output_alias.device == fused_out.device
-            and output_alias.is_contiguous()
-        ):
-            fused_out = output_alias
-        elif current_platform.is_rocm():
+        if current_platform.is_rocm():
             from vllm._aiter_ops import rocm_aiter_ops
 
             if (
@@ -1564,6 +1550,12 @@ class FusedMoEKernel:
             return False
 
     @property
+    def inplace(self) -> bool:
+        if isinstance(self.impl, FusedMoEKernelModularImpl):
+            return self.impl.inplace
+        return False
+
+    @property
     def is_monolithic(self) -> bool:
         return isinstance(self.impl, FusedMoEKernelMonolithicImpl)
 
@@ -1574,6 +1566,10 @@ class FusedMoEKernel:
     @property
     def fused_experts(self) -> FusedMoEExperts:
         return self.impl.fused_experts
+
+    @property
+    def moe_config(self) -> FusedMoEConfig:
+        return self.fused_experts.moe_config
 
     def supports_lora(self) -> bool:
         return self.fused_experts.supports_lora()
